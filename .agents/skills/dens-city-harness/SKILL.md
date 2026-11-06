@@ -73,6 +73,13 @@ The LLM harness does **not** evaluate physics equations directly or handle raw 3
   - `agent_action_required` (prescriptive guidance on what parameter to tune or what tool to call next).
 - Do not blindly retry the identical call; apply the suggested remediation.
 
+### Rule 5: First-Principles Compute Estimation (Zero Guesswork)
+- **Never guess or assume pipeline runtimes** (e.g. "runs overnight", "takes hours", "too slow for interactive use") based on unexamined legacy assumptions.
+- **Calculate FLOPs from First Principles**: Compute $\text{Total FLOPs} = N_{\text{steps}} \times \text{FLOPs/step}$ and memory bandwidth limits ($\text{Bytes} / \text{Bandwidth}$) against target hardware (e.g. RTX 4090: 82.6 TFLOPS FP32 compute, 1,008 GB/s bandwidth; CPU: ~1 TFLOPS, 50 GB/s bandwidth).
+- **Identify Optimal Platform**: Select the most performant platform (GPU `tinygrad` `DEV=NV`/CUDA for tensor operations and neural force fields; compiled C99 for sub-microsecond analytical filters).
+- **Single-Source Principle**: Never maintain duplicate CPU and GPU implementations of the same physics logic.
+- **Empirical Validation**: Validate kernel execution times empirically (e.g. checking static JIT schedule with `DEBUG=2` in Tinygrad) before locking runtime budgets.
+
 ---
 
 ## 3. The 9 MCP Tools Reference

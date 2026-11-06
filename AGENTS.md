@@ -120,3 +120,21 @@ uv run dens-city --train-swarm --spec oled --train-steps 5000000
 uv run pytest tests/ -v
 uv run ruff check src/ tests/
 ```
+
+---
+
+## 6. First-Principles Compute Estimation & Platform Selection Protocol
+
+> [!IMPORTANT]
+> **NO GUESSWORK MANDATE**: Whenever proposing new solvers, estimating simulation runtimes, or designing multiscale physics pipelines:
+> 1. **Zero Guesswork / No Arbitrary Runtimes**: Never assume a numerical calculation will take "overnight", "hours", or "minutes" without deriving algorithmic FLOPs and data throughput from first principles.
+> 2. **Calculate FLOPs from First Principles**:
+>    $$\text{Total FLOPs} = N_{\text{steps}} \times \text{FLOPs/step}$$
+>    Quantify exact complexity for tensor operations, sparse matmuls, and message passing.
+> 3. **Hardware Roofline Limits**: Compare computational intensity ($\text{FLOPs/byte}$) against GPU capabilities (RTX 4090: 82.6 TFLOPS FP32 compute, 1,008 GB/s bandwidth; CPU: ~1 TFLOPS, 50 GB/s bandwidth).
+> 4. **Select Most Performant Platform (Single-Source Principle)**:
+>    - **GPU `tinygrad` (`DEV=NV`) / CUDA**: For batched tensor operations, JIT-compiled matrix-free solvers, and neural force fields.
+>    - **Compiled C99 (`-O3 -march=native`)**: For sub-microsecond analytical filters and graph preprocessing.
+>    - **Never maintain duplicate CPU and GPU implementations of the same physics logic.**
+> 5. **Empirical JIT Verification**: Validate compute estimates with a quick prototype or spike (measuring kernel launch time with `DEBUG=2`, verifying static UOp graphs without continuous recompilation).
+
