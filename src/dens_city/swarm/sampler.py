@@ -20,10 +20,8 @@ from dens_city.swarm.env import CDFTSwarmEnv
 from dens_city.swarm.policy import MolecularSwarmPolicy
 from dens_city.swarm.spec_loader import SwarmSpecLoader
 from dens_city.swarm.trainer import VectorizedSwarmEnv
-from dens_city.utils.materials import (
-    MolecularBatch,
-    solve_bulk_density_from_chemical_potential,
-)
+from dens_city.utils.materials import MolecularBatch
+from dens_city.utils.thermo import solve_bulk_density_from_chemical_potential
 
 
 @dataclass

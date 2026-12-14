@@ -1,19 +1,20 @@
 """
 Multi-Objective Funnel Ranker for dens-city.
-Filters and ranks thousands of RL-generated molecular candidates against
-coupled cDFT thermodynamics, Normalizing Flow exact log-likelihood,
-3D microscopic internal energy stability, target material specifications,
-and RDKit Synthetic Accessibility (SA Score) constraints.
+Filters and ranks molecular candidates against coupled cDFT thermodynamics,
+Boltzmann Flow log-likelihood, EGNN microscopic energy/forces, and RDKit SA Score.
 """
 
 from __future__ import annotations
 
 import csv
+import io
 import math
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from dens_city.runtime_helpers import atomic_write_text
 from dens_city.utils.pipeline import MaterialPipelineResult
 
 try:
@@ -26,18 +27,13 @@ except ImportError:
 
 
 def compute_sa_score(smiles: str = "", mol2_content: str = "") -> Optional[float]:
-    """
-    Computes RDKit Synthetic Accessibility (SA) Score (1.0 = easy to synthesize, 10.0 = difficult).
-    Returns None if RDKit/sascorer is unavailable or parsing fails.
-    """
+    """Computes RDKit Synthetic Accessibility (SA) Score (1.0 easy .. 10.0 difficult), or None if unavailable."""
     if not HAS_RDKIT_SA:
         return None
     try:
-        mol = None
-        if smiles:
-            mol = Chem.MolFromSmiles(smiles)
-        if mol is None and mol2_content:
-            mol = Chem.MolFromMol2Block(mol2_content)
+        mol = (Chem.MolFromSmiles(smiles) if smiles else None) or (
+            Chem.MolFromMol2Block(mol2_content) if mol2_content else None
+        )
         if mol is not None:
             return float(sascorer.calculateScore(mol))
     except Exception:
@@ -47,9 +43,7 @@ def compute_sa_score(smiles: str = "", mol2_content: str = "") -> Optional[float
 
 @dataclass
 class RankedCandidate:
-    """
-    Encapsulates a fully evaluated and scored molecular candidate across all 5 funnel stages.
-    """
+    """Evaluated and scored molecular candidate across all funnel stages."""
 
     rank: int
     name: str
@@ -82,11 +76,38 @@ class RankedCandidate:
         return d
 
 
+def _deduplicate_candidates(evaluated: List[RankedCandidate]) -> List[RankedCandidate]:
+    """Keeps the highest-scoring conformer per canonical SMILES or WL graph hash."""
+    unique: Dict[str, RankedCandidate] = {}
+    for cand in evaluated:
+        key = cand.smiles.strip() or (f"wl_{cand.wl_hash}" if cand.wl_hash != 0 else cand.name)
+        if key not in unique or cand.funnel_score > unique[key].funnel_score:
+            unique[key] = cand
+    return list(unique.values())
+
+
+def _mark_pareto_frontier(candidates: List[RankedCandidate]) -> None:
+    """Assigns 1-based rank and marks non-dominated candidates across the 5-objective frontier."""
+    objs = [
+        (
+            c.wall_pressure_bar,
+            c.bg_log_likelihood,
+            -(c.egnn_energy if c.egnn_energy != 0.0 else c.bg_energy_mean),
+            -c.egnn_force_rms,
+            c.rl_reward,
+        )
+        for c in candidates
+    ]
+    for i, (c, o1) in enumerate(zip(candidates, objs)):
+        c.rank = i + 1
+        c.is_pareto_optimal = not any(
+            i != j and all(b >= a for a, b in zip(o1, o2)) and any(b > a for a, b in zip(o1, o2))
+            for j, o2 in enumerate(objs)
+        )
+
+
 class FunnelRanker:
-    """
-    Ranks candidate molecules using coupled cDFT + Boltzmann Normalizing Flow + EGNN MLFF observables
-    with an RDKit Synthetic Accessibility (SA Score) safety gate.
-    """
+    """Ranks candidate molecules using coupled cDFT + Boltzmann Flow + EGNN MLFF observables with an SA gate."""
 
     def __init__(
         self,
@@ -104,201 +125,108 @@ class FunnelRanker:
         enable_sa_filter: bool = True,
     ):
         self.target_spec = target_spec
-        self.w_rl = w_rl
-        self.w_cdft = w_cdft
-        self.w_boltzmann = w_boltzmann
-        self.w_egnn = w_egnn
-        self.alpha_energy = alpha_energy
-        self.beta_logp = beta_logp
-        self.gamma_var = gamma_var
-        self.alpha_egnn_energy = alpha_egnn_energy
-        self.beta_egnn_force = beta_egnn_force
-
+        self.w_rl, self.w_cdft, self.w_boltzmann, self.w_egnn = w_rl, w_cdft, w_boltzmann, w_egnn
+        self.alpha_energy, self.beta_logp, self.gamma_var = alpha_energy, beta_logp, gamma_var
+        self.alpha_egnn_energy, self.beta_egnn_force = alpha_egnn_energy, beta_egnn_force
         self.min_p_wall = float(target_spec.get("min_wall_pressure_bar", 15.0))
+        self.min_contact_ratio = float(target_spec.get("min_contact_ratio", self.min_p_wall))
         self.max_solv = float(target_spec.get("max_solvation_kcal", -3.0))
         self.max_mw = float(target_spec.get("max_molecular_weight", 850.0))
-
-        if max_sa_score is not None:
-            self.max_sa_score = float(max_sa_score)
-        else:
-            self.max_sa_score = float(target_spec.get("max_sa_score", 6.0))
+        self.max_sa_score = float(max_sa_score if max_sa_score is not None else target_spec.get("max_sa_score", 6.0))
         self.enable_sa_filter = bool(enable_sa_filter)
         self.last_num_dropped_sa: int = 0
+
+    def _score_candidate(
+        self, meta: Dict[str, Any], res: Optional[MaterialPipelineResult]
+    ) -> Optional[RankedCandidate]:
+        smiles_str, mol2_str = meta.get("smiles", ""), meta.get("mol2", "")
+        raw_sa = meta.get("sa_score")
+        sa_score = float(raw_sa) if raw_sa is not None else compute_sa_score(smiles=smiles_str, mol2_content=mol2_str)
+        num_heavy = max(1, int(meta.get("num_sites", meta.get("num_atoms", 20))))
+        if (
+            self.enable_sa_filter
+            and sa_score is not None
+            and sa_score > max(self.max_sa_score, 0.18 * float(num_heavy) + 1.5)
+        ):
+            return None
+
+        def _val(attr: str, meta_key: str = "", default: float = 0.0) -> float:
+            v = getattr(res, attr, None) if res is not None else None
+            return float(v) if v is not None else float(meta.get(meta_key, default) if meta_key else default)
+
+        rl_reward = float(meta.get("rl_reward", 0.0))
+        p_w = float(res.wall_pressure_bar) if res else float(meta.get("p_wall", 0.0))
+        contact_ratio = _val("contact_ratio", "contact_ratio", 1.0)
+        solv_e = _val("solvation_free_energy_kcal_mol", "omega_solv", 0.0)
+        bg_logp, bg_u_mean, bg_u_var = _val("bg_log_likelihood"), _val("bg_energy_mean"), _val("bg_energy_var")
+        egnn_u, egnn_f_rms = _val("egnn_energy"), _val("egnn_force_rms")
+
+        has_cr = (res is not None and getattr(res, "contact_ratio", None) is not None) or meta.get(
+            "contact_ratio"
+        ) is not None
+        p_ratio = (
+            (contact_ratio / max(1.0, self.min_contact_ratio))
+            if (has_cr and contact_ratio > 0.0)
+            else (p_w / max(1.0, self.min_p_wall) if p_w > 0.0 else max(0.0, contact_ratio))
+        )
+        s_cdft_solv = (
+            (1.0 + 0.1 * min(10.0, self.max_solv - solv_e))
+            if solv_e <= self.max_solv
+            else max(-2.0, 1.0 - float(math.log1p(math.exp(min(20.0, solv_e - self.max_solv)))))
+        )
+        s_cdft = 0.7 * min(3.0, p_ratio) + 0.3 * s_cdft_solv
+        s_bg = (
+            self.beta_logp * bg_logp
+            - self.alpha_energy * max(-10000.0, min(10000.0, bg_u_mean))
+            - self.gamma_var * min(50000.0, bg_u_var)
+        )
+        u_per_atom = egnn_u / float(max(1, int(meta.get("num_atoms", meta.get("num_sites", 20)))))
+        s_egnn = -self.alpha_egnn_energy * max(-1000.0, min(5000.0, u_per_atom)) - self.beta_egnn_force * min(
+            100.0, egnn_f_rms
+        )
+        total_score = (
+            self.w_rl * max(0.0, rl_reward) + self.w_cdft * s_cdft + self.w_boltzmann * s_bg + self.w_egnn * s_egnn
+        )
+
+        return RankedCandidate(
+            rank=0,
+            name=meta["name"],
+            funnel_score=float(total_score),
+            rl_reward=rl_reward,
+            wall_pressure_bar=p_w,
+            target_wall_pressure_bar=self.min_p_wall,
+            contact_ratio=contact_ratio,
+            solvation_free_energy_kcal_mol=solv_e,
+            target_solvation_kcal=self.max_solv,
+            bg_log_likelihood=bg_logp,
+            bg_energy_mean=bg_u_mean,
+            bg_energy_var=bg_u_var,
+            egnn_energy=egnn_u,
+            egnn_force_rms=egnn_f_rms,
+            molecular_weight=float(meta.get("mw", 0.0)),
+            num_sites=int(meta.get("num_atoms", 0)),
+            pmi_linearity=float(meta.get("pmi_linearity", 0.0)),
+            aromatic_density=float(meta.get("aromatic_density", 0.0)),
+            rotatable_fraction=float(meta.get("rotatable_fraction", 0.0)),
+            mol2_content=mol2_str,
+            sa_score=sa_score,
+            smiles=smiles_str,
+            wl_hash=int(meta.get("wl_hash", 0)),
+        )
 
     def rank_candidates(
         self,
         candidate_metadata: List[Dict[str, Any]],
         pipeline_results: List[MaterialPipelineResult],
     ) -> List[RankedCandidate]:
-        """
-        Combines Stage 1 RL swarm metrics with Stage 2/3 cDFT, Boltzmann Generator,
-        and EGNN quantum observables into a unified Pareto-ranked candidate list,
-        applying an RDKit synthesizability safety gate (if SA > max_sa_score: drop).
-        """
+        """Scores, SA-gates, deduplicates, sorts, and marks Pareto-optimal candidates."""
         results_by_name = {r.material_name: r for r in pipeline_results}
-
-        evaluated: List[RankedCandidate] = []
-        num_dropped_sa = 0
-
-        for meta in candidate_metadata:
-            name = meta["name"]
-            res = results_by_name.get(name)
-
-            smiles_str = meta.get("smiles", "")
-            mol2_str = meta.get("mol2", "")
-
-            # 0. Synthesizability (SA Score) Safety Gate (Size-Normalized Complexity SA_density)
-            sa_score = meta.get("sa_score")
-            if sa_score is None:
-                sa_score = compute_sa_score(smiles=smiles_str, mol2_content=mol2_str)
-            else:
-                sa_score = float(sa_score)
-
-            num_heavy = max(1, int(meta.get("num_sites", meta.get("num_atoms", 20))))
-            # Size-normalized allowance: SA_max = 0.18 * N_heavy + 1.5 (or explicit YAML target)
-            sa_allowance = max(self.max_sa_score, 0.18 * float(num_heavy) + 1.5)
-
-            if self.enable_sa_filter and sa_score is not None and sa_score > sa_allowance:
-                num_dropped_sa += 1
-                continue  # Drop candidate exceeding synthesizability difficulty threshold
-
-            rl_reward = float(meta.get("rl_reward", 0.0))
-            p_w = float(res.wall_pressure_bar) if res else float(meta.get("p_wall", 0.0))
-            contact_ratio = (
-                float(res.contact_ratio)
-                if (res and hasattr(res, "contact_ratio") and res.contact_ratio is not None)
-                else float(meta.get("contact_ratio", 1.0))
-            )
-            wl_hash = int(meta.get("wl_hash", 0))
-
-            solv_e = (
-                float(res.solvation_free_energy_kcal_mol)
-                if (res and res.solvation_free_energy_kcal_mol is not None)
-                else float(meta.get("omega_solv", 0.0))
-            )
-            bg_logp = float(res.bg_log_likelihood) if (res and res.bg_log_likelihood is not None) else 0.0
-            bg_u_mean = float(res.bg_energy_mean) if (res and res.bg_energy_mean is not None) else 0.0
-            bg_u_var = float(res.bg_energy_var) if (res and res.bg_energy_var is not None) else 0.0
-            egnn_u = float(res.egnn_energy) if (res and res.egnn_energy is not None) else 0.0
-            egnn_f_rms = float(res.egnn_force_rms) if (res and res.egnn_force_rms is not None) else 0.0
-
-            # 1. RL Score Component
-            s_rl = max(0.0, rl_reward)
-
-            # 2. cDFT Thermodynamic Score Component
-            # Reward contact ratio / wall pressure exceeding threshold, penalize failing threshold
-            p_ratio = (
-                contact_ratio / max(0.5, self.min_p_wall) if contact_ratio > 0.0 else p_w / max(1.0, self.min_p_wall)
-            )
-            s_cdft_p = min(3.0, p_ratio)
-            if solv_e <= self.max_solv:
-                s_cdft_solv = 1.0 + 0.1 * min(10.0, self.max_solv - solv_e)
-            else:
-                excess = solv_e - self.max_solv
-                s_cdft_solv = max(-2.0, 1.0 - float(math.log1p(math.exp(min(20.0, excess)))))
-            s_cdft = 0.7 * s_cdft_p + 0.3 * s_cdft_solv
-
-            # 3. Boltzmann Normalizing Flow PDF & Structural Energy Component
-            # Higher log p(x) -> more accessible from prior without steric clash
-            # Lower <U_3D> -> lower energy ground state
-            # Lower Var(U) -> rigid, stable conformer ensemble
-            s_bg = (
-                self.beta_logp * bg_logp
-                - self.alpha_energy * max(-10000.0, min(10000.0, bg_u_mean))
-                - self.gamma_var * min(50000.0, bg_u_var)
-            )
-
-            # 4. EGNN Quantum Force Field Component (Per-Atom Normalized)
-            # Lower U_EGNN / N -> quantum ground state energetic minimum
-            # Lower ||F_EGNN||_RMS / sqrt(N) -> true stationary quantum minimum
-            num_atoms_norm = max(1, int(meta.get("num_atoms", meta.get("num_sites", 20))))
-            u_egnn_per_atom = egnn_u / float(num_atoms_norm)
-            f_egnn_norm = egnn_f_rms / math.sqrt(float(num_atoms_norm))
-            s_egnn = -self.alpha_egnn_energy * max(-1000.0, min(5000.0, u_egnn_per_atom)) - self.beta_egnn_force * min(
-                100.0, f_egnn_norm
-            )
-
-            # Total Composite Score
-            total_score = self.w_rl * s_rl + self.w_cdft * s_cdft + self.w_boltzmann * s_bg + self.w_egnn * s_egnn
-
-            cand = RankedCandidate(
-                rank=0,
-                name=name,
-                funnel_score=float(total_score),
-                rl_reward=rl_reward,
-                wall_pressure_bar=p_w,
-                target_wall_pressure_bar=self.min_p_wall,
-                contact_ratio=contact_ratio,
-                solvation_free_energy_kcal_mol=solv_e,
-                target_solvation_kcal=self.max_solv,
-                bg_log_likelihood=bg_logp,
-                bg_energy_mean=bg_u_mean,
-                bg_energy_var=bg_u_var,
-                egnn_energy=egnn_u,
-                egnn_force_rms=egnn_f_rms,
-                molecular_weight=float(meta.get("mw", 0.0)),
-                num_sites=int(meta.get("num_atoms", 0)),
-                pmi_linearity=float(meta.get("pmi_linearity", 0.0)),
-                aromatic_density=float(meta.get("aromatic_density", 0.0)),
-                rotatable_fraction=float(meta.get("rotatable_fraction", 0.0)),
-                mol2_content=mol2_str,
-                sa_score=sa_score,
-                smiles=smiles_str,
-                wl_hash=wl_hash,
-            )
-            evaluated.append(cand)
-
-        self.last_num_dropped_sa = num_dropped_sa
-
-        # Deduplicate across candidate graphs using canonical SMILES or WL graph hash
-        # Keeps the highest-scoring evaluated conformer for each unique topological structure
-        unique_candidates: Dict[str, RankedCandidate] = {}
-        for cand in evaluated:
-            key = (
-                cand.smiles.strip()
-                if cand.smiles and cand.smiles.strip()
-                else (f"wl_{cand.wl_hash}" if cand.wl_hash != 0 else cand.name)
-            )
-            if key not in unique_candidates or cand.funnel_score > unique_candidates[key].funnel_score:
-                unique_candidates[key] = cand
-
-        deduped_evaluated = list(unique_candidates.values())
-
-        # Sort by total score descending
-        deduped_evaluated.sort(key=lambda c: c.funnel_score, reverse=True)
-
-        # Compute Pareto optimality across (contact_ratio / wall_pressure, bg_log_likelihood, -egnn_energy, -egnn_force_rms, rl_reward)
-        for i, c1 in enumerate(deduped_evaluated):
-            c1.rank = i + 1
-            is_dominated = False
-            # If EGNN energy is populated, use quantum energy, else fall back to classical
-            u1 = c1.egnn_energy if c1.egnn_energy != 0.0 else c1.bg_energy_mean
-            f1 = c1.egnn_force_rms
-
-            for j, c2 in enumerate(deduped_evaluated):
-                if i != j:
-                    u2 = c2.egnn_energy if c2.egnn_energy != 0.0 else c2.bg_energy_mean
-                    f2 = c2.egnn_force_rms
-
-                    if (
-                        c2.wall_pressure_bar >= c1.wall_pressure_bar
-                        and c2.bg_log_likelihood >= c1.bg_log_likelihood
-                        and u2 <= u1
-                        and f2 <= f1
-                        and c2.rl_reward >= c1.rl_reward
-                        and (
-                            c2.wall_pressure_bar > c1.wall_pressure_bar
-                            or c2.bg_log_likelihood > c1.bg_log_likelihood
-                            or u2 < u1
-                            or f2 < f1
-                            or c2.rl_reward > c1.rl_reward
-                        )
-                    ):
-                        is_dominated = True
-                        break
-            c1.is_pareto_optimal = not is_dominated
-
-        return deduped_evaluated
+        scored = [self._score_candidate(m, results_by_name.get(m["name"])) for m in candidate_metadata]
+        evaluated = [c for c in scored if c is not None]
+        self.last_num_dropped_sa = len(scored) - len(evaluated)
+        deduped = sorted(_deduplicate_candidates(evaluated), key=lambda c: c.funnel_score, reverse=True)
+        _mark_pareto_frontier(deduped)
+        return deduped
 
     def export_results(
         self,
@@ -306,57 +234,41 @@ class FunnelRanker:
         out_dir: str | Path,
         top_k: int = 20,
     ) -> Dict[str, Any]:
-        """
-        Exports top K candidates to .mol2 files, CSV table, and Markdown report.
-        """
+        """Exports top-K candidates to .mol2 files, CSV summary, and Markdown report."""
         out_path = Path(out_dir)
         mol2_dir = out_path / "top_candidates_mol2"
         mol2_dir.mkdir(parents=True, exist_ok=True)
-
         top_list = ranked_candidates[:top_k]
 
-        # 1. Export top .mol2 structures
-        for cand in top_list:
-            if cand.mol2_content:
-                mol2_file = mol2_dir / f"rank_{cand.rank:02d}_{cand.name}.mol2"
-                mol2_file.write_text(cand.mol2_content, encoding="utf-8")
+        for c in top_list:
+            if c.mol2_content:
+                safe = re.sub(r"[^\w\-]", "_", c.name).strip("_") or f"cand_{c.rank}"
+                atomic_write_text(mol2_dir / f"rank_{c.rank:02d}_{safe}.mol2", c.mol2_content)
 
-        # 2. Export CSV summary
         csv_file = out_path / "funnel_summary.csv"
         if top_list:
-            fieldnames = list(top_list[0].to_dict().keys())
-            with open(csv_file, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=fieldnames)
-                writer.writeheader()
-                for cand in top_list:
-                    writer.writerow(cand.to_dict())
+            buf = io.StringIO()
+            writer = csv.DictWriter(buf, fieldnames=list(top_list[0].to_dict().keys()))
+            writer.writeheader()
+            writer.writerows(c.to_dict() for c in top_list)
+            atomic_write_text(csv_file, buf.getvalue())
 
-        # 3. Export Markdown summary report
         md_file = out_path / "funnel_report.md"
         lines = [
             "# Generative Molecular Funnel Report (Quantum-Refined & SA-Gated)",
             "",
-            f"**Total Candidates Screened**: {len(ranked_candidates)}",
-            f"**Top Candidates Exported**: {len(top_list)}",
+            f"**Total Candidates Screened**: {len(ranked_candidates)} | **Top Candidates Exported**: {len(top_list)}",
             "",
-            "| Rank | Candidate | Score | SA Score | P_wall (bar) | ln p(x) | <U_3D> (K) | U_EGNN (K) | F_RMS | MW (amu) | Sites | Pareto |",
+            "| Rank | Candidate | Score | SA Score | P_wall (bar) | ln p(x) | <U_3D> (K) | U_EGNN (kcal/mol) | F_RMS | MW (amu) | Sites | Pareto |",
             "|:---:|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|:---:|",
+            *(
+                f"| {c.rank} | `{c.name}` | **{c.funnel_score:+.3f}** | {f'{c.sa_score:.2f}' if c.sa_score is not None else 'N/A'} | "
+                f"{c.wall_pressure_bar:.1f} / {c.target_wall_pressure_bar:.1f} | {c.bg_log_likelihood:+.2f} | {c.bg_energy_mean:.1f} | "
+                f"{c.egnn_energy:.1f} | {c.egnn_force_rms:.2f} | {c.molecular_weight:.1f} | {c.num_sites} | {'Yes' if c.is_pareto_optimal else 'No'} |"
+                for c in top_list
+            ),
         ]
-
-        for cand in top_list:
-            pareto_str = "Yes" if cand.is_pareto_optimal else "No"
-            sa_str = f"{cand.sa_score:.2f}" if cand.sa_score is not None else "N/A"
-            lines.append(
-                f"| {cand.rank} | `{cand.name}` | **{cand.funnel_score:+.3f}** | "
-                f"{sa_str} | "
-                f"{cand.wall_pressure_bar:.1f} / {cand.target_wall_pressure_bar:.1f} | "
-                f"{cand.bg_log_likelihood:+.2f} | {cand.bg_energy_mean:.1f} | "
-                f"{cand.egnn_energy:.1f} | {cand.egnn_force_rms:.2f} | "
-                f"{cand.molecular_weight:.1f} | {cand.num_sites} | {pareto_str} |"
-            )
-
-        md_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
+        atomic_write_text(md_file, "\n".join(lines) + "\n")
         return {
             "total_candidates": len(ranked_candidates),
             "top_k_exported": len(top_list),

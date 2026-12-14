@@ -18,7 +18,6 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import numpy as np
-import torch
 from tinygrad import Tensor, dtypes
 
 from dens_city.boltzmann.bijectors import Base2CartesianFlow
@@ -39,6 +38,8 @@ def detect_optimal_gpu_batch_size(requested_batch_size: Optional[int] = None) ->
     """Auto-detects GPU VRAM and selects optimal static power-of-2 batch size."""
     if requested_batch_size is not None and requested_batch_size > 0:
         return requested_batch_size
+    import torch
+
     try:
         if torch.cuda.is_available():
             vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024**3)
@@ -107,6 +108,8 @@ def run_generative_funnel(
         print(f"Target Max Solvation: <= {target_spec.get('max_solvation_kcal', -3.0):.1f} kcal/mol")
         print(f"Target Max Weight:   <= {target_spec.get('max_molecular_weight', 850.0):.1f} amu")
         print("=" * 80)
+
+    import torch
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
 

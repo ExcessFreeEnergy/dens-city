@@ -144,7 +144,7 @@ def run_spec_rl_stage(
     )
 
     policy = MolecularSwarmPolicy(
-        obs_size=88,
+        obs_size=getattr(vec_env, "obs_size", 152),
         hidden_size=256,
         recurrent=False,
     )

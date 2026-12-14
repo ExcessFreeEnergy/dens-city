@@ -27,7 +27,7 @@ from typing import List, Optional
 
 from tinygrad.helpers import colored
 
-from dens_city.utils.materials import MaterialLoader
+from dens_city.utils.mol2 import MaterialLoader
 from dens_city.utils.pipeline import (
     AsyncArtifactWriter,
     AsyncBatchPrefetcher,
@@ -1156,7 +1156,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # MODE: Train EGNN Dynamic Quantum Charges Mode
     # =========================================================================
     if args.train_charges:
-        from dens_city.boltzmann.train_charges import run_train_charges
+        from dens_city.training import run_train_charges
 
         run_train_charges(
             epochs=args.charge_epochs,
@@ -1173,31 +1173,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     # =========================================================================
     # MODE: FastAPI Server & MCP Modes for Autonomous LLM Harness
     # =========================================================================
-    if args.serve_api:
-        from dens_city.server.app import start_server
-
-        print(colored(f"Starting dens-city FastAPI Server on http://{args.host}:{args.port}...", "cyan"))
-        start_server(host=args.host, port=args.port)
-        return 0
-
-    if args.serve_mcp:
-        from dens_city.server.mcp_server import mcp
-
+    if args.serve_api or args.serve_mcp or args.cleanup_pools:
         print(
-            colored(f"Starting dens-city Model Context Protocol (MCP) Server (transport={args.transport})...", "cyan"),
+            colored(
+                "Error: Standalone FastAPI/MCP server and artifact pool endpoints were removed in favor of external service hosting.",
+                "red",
+            ),
             file=sys.stderr,
         )
-        mcp.run(transport=args.transport)
-        return 0
-
-    if args.cleanup_pools:
-        from dens_city.server.pools import ArtifactPoolStore
-
-        store = ArtifactPoolStore()
-        keep_pareto = args.cleanup_mode == "keep_pareto_only"
-        deleted, freed = store.prune_intermediate_pools(keep_pareto=keep_pareto)
-        print(colored(f"Cleaned up {len(deleted)} pool(s) ({freed / (1024 * 1024):.2f} MB freed).", "green"))
-        return 0
+        return 1
 
     # =========================================================================
     # MODE 1: 3D Interactive Raylib Visualizer Mode
@@ -1409,7 +1393,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # MODE 9: Solvation Benchmark Validation & Verification Mode
     # =========================================================================
     if args.verify_freesolv or args.verify_solvatum or args.verify_dataset:
-        from dens_city.utils.verification import verify_pipeline_against_dataset
+        from dens_city.benchmarks.verification import verify_pipeline_against_dataset
 
         if args.verify_dataset:
             target_dataset = args.verify_dataset
@@ -1446,7 +1430,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         return subprocess.run(["bash", str(installer_script)], check=False).returncode
 
     if args.solvatum_ratchet_gate:
-        from dens_city.utils.ratchet_gate import evaluate_solvatum_ratchet_gate
+        from dens_city.benchmarks.ratchet_gate import evaluate_solvatum_ratchet_gate
 
         passed, _, _ = evaluate_solvatum_ratchet_gate(
             results_dir=args.results_dir,
@@ -1462,7 +1446,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # MODE 9.5: Analytical Delta-KRR Universal Recalibration
     # =========================================================================
     if args.recalibrate_krr:
-        from dens_city.boltzmann.train_charges import recalibrate_universal_krr
+        from dens_city.training import recalibrate_universal_krr
 
         print(colored("=" * 88, "magenta"))
         print(colored("  MODE 9.5: Universal Analytical Delta-KRR Recalibration", "magenta"))

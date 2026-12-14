@@ -1,4 +1,3 @@
-#define NO_RAYLIB
 #include "cdft_swarm.h"
 
 // -------------------------------------------------------------
@@ -36,7 +35,23 @@ void env_free(Env* env) {
     free(env);
 }
 
-void env_set_targets(Env* env, float elast, float tens, float tough, float light, float max_solv, float min_pwall, float max_mw, int min_val) {
+void env_set_targets(
+    Env* env,
+    float elast,
+    float tens,
+    float tough,
+    float light,
+    float max_solv,
+    float min_pwall,
+    float max_mw,
+    int min_val,
+    float sa_thresh,
+    float sa_slope,
+    float shear,
+    float cost,
+    float safety,
+    float contact
+) {
     if (!env) return;
     env->targets.target_elasticity = elast;
     env->targets.target_tensile = tens;
@@ -46,6 +61,12 @@ void env_set_targets(Env* env, float elast, float tens, float tough, float light
     env->targets.min_wall_pressure_bar = min_pwall;
     env->targets.max_molecular_weight = max_mw;
     env->targets.min_valency = min_val;
+    env->targets.sa_threshold = sa_thresh;
+    env->targets.sa_penalty_slope = sa_slope;
+    env->targets.target_shear_modulus_proxy = shear;
+    env->targets.target_precursor_cost_usd = cost;
+    env->targets.target_safety_tier_penalty = safety;
+    env->targets.target_hydrophobic_contact_angle = contact;
 }
 
 void env_reset(Env* env) {
@@ -162,6 +183,182 @@ int env_get_atom_exclusions(Env* env, float* excl_out) {
     return g->num_atoms;
 }
 
+// Vacuum-hull and Score Telemetry Getters
+float env_get_r_shear(Env* env) { return env ? env->log.r_shear : 0.0f; }
+float env_get_r_cost(Env* env) { return env ? env->log.r_cost : 0.0f; }
+float env_get_r_safety(Env* env) { return env ? env->log.r_safety : 0.0f; }
+float env_get_r_contact_angle(Env* env) { return env ? env->log.r_contact_angle : 0.0f; }
+float env_get_score(Env* env) { return env ? env->log.score : 0.0f; }
+float env_get_perf(Env* env) { return env ? env->log.perf : 0.0f; }
+
+// Dynamic Fragment Library API
+int env_clear_fragments(Env* env) {
+    if (!env) return -1;
+    memset(&env->lib, 0, sizeof(FragmentLibrary));
+    return 0;
+}
+
+int env_get_num_fragments(Env* env) {
+    if (!env) return 0;
+    return env->lib.num_fragments;
+}
+
+int env_register_fragment(
+    Env* env,
+    const char* id,
+    const char* name,
+    int is_scaffold,
+    int is_cap,
+    int is_linker,
+    uint16_t root_port_type,
+    float cost_usd_per_kg,
+    int safety_tier,
+    int num_atoms,
+    const float* atom_pos_xyz,
+    const int* atom_z,
+    const float* atom_mass,
+    const float* atom_charge,
+    const float* atom_sigma,
+    const float* atom_eps,
+    const int* atom_aromatic,
+    const int* atom_ring_id,
+    int num_bonds,
+    const int* bond_u,
+    const int* bond_v,
+    const int* bond_order,
+    const int* bond_rotatable,
+    int num_ports,
+    const int* port_origin,
+    const float* port_pos,
+    const float* port_normal,
+    const uint16_t* port_types
+) {
+    if (!env) return -1;
+    if (env->lib.num_fragments >= MAX_FRAGMENT_SLOTS) return -2;
+
+    int slot = env->lib.num_fragments;
+    FragmentTemplate* ft = &env->lib.fragments[slot];
+    memset(ft, 0, sizeof(FragmentTemplate));
+
+    set_ft_info(ft, id, name);
+    ft->is_scaffold = (is_scaffold != 0);
+    ft->is_cap = (is_cap != 0);
+    ft->is_linker = (is_linker != 0);
+    ft->root_port_type = root_port_type;
+    ft->cost_usd_per_kg = cost_usd_per_kg;
+    ft->safety_tier = safety_tier;
+
+    if (num_atoms > 96) num_atoms = 96;
+    ft->num_atoms = num_atoms;
+    for (int i = 0; i < num_atoms; i++) {
+        ft->atoms[i].pos = vec3_create(atom_pos_xyz[i * 3 + 0], atom_pos_xyz[i * 3 + 1], atom_pos_xyz[i * 3 + 2]);
+        ft->atoms[i].atomic_number = atom_z[i];
+        ft->atoms[i].mass = atom_mass[i];
+        ft->atoms[i].charge = atom_charge ? atom_charge[i] : 0.0f;
+        ft->atoms[i].sigma = atom_sigma ? atom_sigma[i] : 3.4f;
+        ft->atoms[i].epsilon_k = atom_eps ? atom_eps[i] : 100.0f;
+        ft->atoms[i].is_aromatic = (atom_aromatic && atom_aromatic[i] != 0);
+        ft->atoms[i].ring_id = atom_ring_id ? atom_ring_id[i] : 0;
+    }
+
+    if (num_bonds > 128) num_bonds = 128;
+    ft->num_bonds = num_bonds;
+    for (int b = 0; b < num_bonds; b++) {
+        ft->bonds[b].atom_u = bond_u[b];
+        ft->bonds[b].atom_v = bond_v[b];
+        ft->bonds[b].bond_order = bond_order[b];
+        ft->bonds[b].is_rotatable = (bond_rotatable && bond_rotatable[b] != 0);
+    }
+
+    if (num_ports > 12) num_ports = 12;
+    ft->num_ports = num_ports;
+    for (int p = 0; p < num_ports; p++) {
+        ft->ports[p].origin_atom = port_origin[p];
+        ft->ports[p].pos = vec3_create(port_pos[p * 3 + 0], port_pos[p * 3 + 1], port_pos[p * 3 + 2]);
+        ft->ports[p].normal = vec3_create(port_normal[p * 3 + 0], port_normal[p * 3 + 1], port_normal[p * 3 + 2]);
+        ft->ports[p].state = PORT_STATE_EMPTY;
+        ft->ports[p].port_type = port_types ? port_types[p] : PORT_GENERIC;
+    }
+
+    if (ft->is_scaffold && env->lib.num_scaffolds < MAX_FRAGMENT_SLOTS) {
+        env->lib.scaffold_indices[env->lib.num_scaffolds++] = slot;
+    }
+
+    env->lib.num_fragments++;
+    return slot;
+}
+
+// Performance Gate Benchmark
+#include <malloc.h>
+#include <time.h>
+
+int benchmark_c_step_rate_on_env(Env* env, int num_steps, double* elapsed_seconds, size_t* heap_allocs) {
+    if (!env || num_steps <= 0) return -1;
+
+    c_reset(env);
+
+    // Warmup
+    for (int i = 0; i < 50; i++) {
+        compute_action_mask(env);
+        c_step(env);
+    }
+
+    malloc_trim(0);
+    struct mallinfo2 mi_before = mallinfo2();
+
+    struct timespec ts_start, ts_end;
+    clock_gettime(CLOCK_MONOTONIC, &ts_start);
+
+    for (int step = 0; step < num_steps; step++) {
+        compute_action_mask(env);
+        int sel_port = 0;
+        for (int p = 0; p < MAX_PORTS; p++) {
+            if (env->action_mask[p]) {
+                sel_port = p;
+                break;
+            }
+        }
+        int sel_frag = 0;
+        for (int f = 0; f < NUM_FRAGMENT_CHOICES; f++) {
+            if (env->action_mask[MAX_PORTS + f]) {
+                sel_frag = f;
+                break;
+            }
+        }
+        env->actions[0] = (float)sel_port;
+        env->actions[1] = (float)sel_frag;
+
+        c_step(env);
+    }
+
+    clock_gettime(CLOCK_MONOTONIC, &ts_end);
+    struct mallinfo2 mi_after = mallinfo2();
+
+    double sec = (ts_end.tv_sec - ts_start.tv_sec) + (ts_end.tv_nsec - ts_start.tv_nsec) * 1e-9;
+    if (elapsed_seconds) *elapsed_seconds = sec;
+
+    size_t alloc_diff = 0;
+    if (mi_after.uordblks > mi_before.uordblks) {
+        alloc_diff = (size_t)(mi_after.uordblks - mi_before.uordblks);
+    }
+    if (heap_allocs) *heap_allocs = alloc_diff;
+
+    return 0;
+}
+
+int benchmark_c_step_rate(int num_steps, double* elapsed_seconds, size_t* heap_allocs) {
+    if (num_steps <= 0) return -1;
+
+    Env* env = env_create(42);
+    if (!env) return -2;
+
+    int ret = benchmark_c_step_rate_on_env(env, num_steps, elapsed_seconds, heap_allocs);
+
+    env_free(env);
+    return ret;
+}
+
+
 // -------------------------------------------------------------
 // Vectorized Multi-Environment Batch Engine (PufferLib OpenMP)
 // -------------------------------------------------------------
@@ -239,20 +436,82 @@ VecSwarm* vec_swarm_create(int num_envs, unsigned int seed) {
     return v;
 }
 
-void vec_swarm_set_targets(VecSwarm* v, float elast, float tens, float tough, float light, float max_solv, float min_pwall, float max_mw, int min_val, float sa_thresh, float sa_slope) {
+void vec_swarm_set_targets(
+    VecSwarm* v,
+    float elast,
+    float tens,
+    float tough,
+    float light,
+    float max_solv,
+    float min_pwall,
+    float max_mw,
+    int min_val,
+    float sa_thresh,
+    float sa_slope,
+    float shear,
+    float cost,
+    float safety,
+    float contact
+) {
     if (!v) return;
     for (int i = 0; i < v->num_envs; i++) {
-        v->envs[i]->targets.target_elasticity = elast;
-        v->envs[i]->targets.target_tensile = tens;
-        v->envs[i]->targets.target_toughness = tough;
-        v->envs[i]->targets.target_lightweight = light;
-        v->envs[i]->targets.max_solvation_kcal = max_solv;
-        v->envs[i]->targets.min_wall_pressure_bar = min_pwall;
-        v->envs[i]->targets.max_molecular_weight = max_mw;
-        v->envs[i]->targets.min_valency = min_val;
-        v->envs[i]->targets.sa_threshold = sa_thresh;
-        v->envs[i]->targets.sa_penalty_slope = sa_slope;
+        env_set_targets(
+            v->envs[i], elast, tens, tough, light, max_solv, min_pwall,
+            max_mw, min_val, sa_thresh, sa_slope, shear, cost, safety, contact
+        );
     }
+}
+
+int vec_swarm_clear_fragments(VecSwarm* v) {
+    if (!v) return -1;
+    for (int i = 0; i < v->num_envs; i++) {
+        env_clear_fragments(v->envs[i]);
+    }
+    return 0;
+}
+
+int vec_swarm_register_fragment(
+    VecSwarm* v,
+    const char* id,
+    const char* name,
+    int is_scaffold,
+    int is_cap,
+    int is_linker,
+    uint16_t root_port_type,
+    float cost_usd_per_kg,
+    int safety_tier,
+    int num_atoms,
+    const float* atom_pos_xyz,
+    const int* atom_z,
+    const float* atom_mass,
+    const float* atom_charge,
+    const float* atom_sigma,
+    const float* atom_eps,
+    const int* atom_aromatic,
+    const int* atom_ring_id,
+    int num_bonds,
+    const int* bond_u,
+    const int* bond_v,
+    const int* bond_order,
+    const int* bond_rotatable,
+    int num_ports,
+    const int* port_origin,
+    const float* port_pos,
+    const float* port_normal,
+    const uint16_t* port_types
+) {
+    if (!v) return -1;
+    int ret = 0;
+    for (int i = 0; i < v->num_envs; i++) {
+        ret = env_register_fragment(
+            v->envs[i], id, name, is_scaffold, is_cap, is_linker, root_port_type,
+            cost_usd_per_kg, safety_tier, num_atoms, atom_pos_xyz, atom_z, atom_mass,
+            atom_charge, atom_sigma, atom_eps, atom_aromatic, atom_ring_id,
+            num_bonds, bond_u, bond_v, bond_order, bond_rotatable,
+            num_ports, port_origin, port_pos, port_normal, port_types
+        );
+    }
+    return ret;
 }
 
 void vec_swarm_reset(VecSwarm* v) {

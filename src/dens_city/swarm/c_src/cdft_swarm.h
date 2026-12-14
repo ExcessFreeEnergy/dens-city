@@ -11,20 +11,16 @@
 #include <string.h>
 #include <stdbool.h>
 
-#ifndef NO_RAYLIB
-#include "raylib.h"
-#endif
-
 #define MAX_EPISODE_STEPS 16
-#define NUM_FRAGMENT_CHOICES 12 // 0..11 fragments in library
-#define ACTION_FINALIZE 12      // Index 12 indicates molecule finalization / stop
+#define NUM_FRAGMENT_CHOICES MAX_FRAGMENT_SLOTS // 32
+#define ACTION_FINALIZE MAX_FRAGMENT_SLOTS      // 32
 
 #define OBS_GRAPH_FEATS 16
-#define OBS_PORT_FEATS (MAX_PORTS * 4) // 16 * 4 = 64
+#define OBS_PORT_FEATS (MAX_PORTS * 4) // 32 * 4 = 128
 #define OBS_TARGET_FEATS 8
-#define TOTAL_OBS_SIZE (OBS_GRAPH_FEATS + OBS_PORT_FEATS + OBS_TARGET_FEATS) // 16 + 64 + 8 = 88
+#define TOTAL_OBS_SIZE (OBS_GRAPH_FEATS + OBS_PORT_FEATS + OBS_TARGET_FEATS) // 16 + 128 + 8 = 152
 
-#define TOTAL_ACTION_MASK_SIZE (MAX_PORTS + NUM_FRAGMENT_CHOICES + 1) // 16 + 13 = 29
+#define TOTAL_ACTION_MASK_SIZE (MAX_PORTS + NUM_FRAGMENT_CHOICES + 1) // 32 + 32 + 1 = 65
 
 // Multi-Objective Target Specification from YAML
 typedef struct {
@@ -38,6 +34,11 @@ typedef struct {
     int min_valency;             // Minimum reactive crosslinking sites required (e.g. 2)
     float sa_threshold;          // SA score penalty threshold (e.g. 4.5)
     float sa_penalty_slope;      // SA score excess penalty slope (e.g. 2.0)
+    // Vacuum-hull objectives:
+    float target_shear_modulus_proxy;
+    float target_precursor_cost_usd;
+    float target_safety_tier_penalty;
+    float target_hydrophobic_contact_angle;
 } TargetSpec;
 
 // Required PufferLib Log struct (all floats, n last)
@@ -54,20 +55,12 @@ typedef struct {
     float valid_molecules;
     float sa_score;
     float r_sa_penalty;
+    float r_shear;
+    float r_cost;
+    float r_safety;
+    float r_contact_angle;
     float n; // Required as last field
 } Log;
-
-#ifndef NO_RAYLIB
-// Raylib Client visualizer state
-typedef struct {
-    Camera3D camera;
-    float camera_distance;
-    float camera_azimuth;
-    float camera_elevation;
-    bool is_dragging;
-    Vector2 last_mouse_pos;
-} Client;
-#endif
 
 // PufferLib Environment Struct
 typedef struct CDFT_Swarm_Env {
@@ -82,6 +75,7 @@ typedef struct CDFT_Swarm_Env {
 
     // Molecular graph & state
     MolecularGraph graph;
+    FragmentLibrary lib;
     MechanicsProfile mechanics;
     FluidCDFTParams params;
     CDFT_Env_Context ctx;
@@ -100,8 +94,6 @@ typedef struct CDFT_Swarm_Env {
     uint64_t recent_hashes[64];
     int hash_ring_idx;
     int hash_count;
-
-    void* client;
 } CDFT_Swarm_Env;
 
 #define Env CDFT_Swarm_Env
@@ -133,6 +125,9 @@ static inline void compute_action_mask(Env* env) {
     Bitmask128 adj[MAX_ATOMS];
     compute_graph_adjacency_128(&env->graph, adj);
 
+    int num_frags = env->lib.num_fragments;
+    if (num_frags > NUM_FRAGMENT_CHOICES) num_frags = NUM_FRAGMENT_CHOICES;
+
     // Evaluate pair-wise feasibility across all open ports and fragment choices
     for (int p = 0; p < env->graph.num_ports; p++) {
         if (env->graph.ports[p].state != PORT_STATE_EMPTY) continue;
@@ -140,15 +135,15 @@ static inline void compute_action_mask(Env* env) {
         int origin = env->graph.ports[p].origin_atom;
         const Bitmask128* origin_adj = (origin >= 0 && origin < MAX_ATOMS) ? &adj[origin] : NULL;
 
-        for (int f = 0; f < NUM_FRAGMENT_CHOICES; f++) {
-            if (is_attachment_valid_with_adj(&env->graph, p, f, env->targets.max_molecular_weight, NULL, NULL, NULL, origin_adj)) {
+        for (int f = 0; f < num_frags; f++) {
+            if (is_attachment_valid_with_template(&env->graph, p, &env->lib.fragments[f], env->targets.max_molecular_weight, NULL, NULL, NULL, origin_adj)) {
                 port_has_valid_frag[p] = true;
                 frag_has_valid_port[f] = true;
             }
         }
     }
 
-    // 1. Port action mask (indices 0..15): 1 if port is empty and has at least one valid fragment attachment
+    // 1. Port action mask (indices 0..31): 1 if port is empty and has at least one valid fragment attachment
     for (int p = 0; p < MAX_PORTS; p++) {
         if (p < env->graph.num_ports && port_has_valid_frag[p]) {
             env->action_mask[p] = 1;
@@ -157,19 +152,16 @@ static inline void compute_action_mask(Env* env) {
         }
     }
 
-    // 2. Fragment choice action mask (indices 16..27 for fragments 0..11)
+    // 2. Fragment choice action mask (indices 32..63 for fragments 0..31)
     unsigned char* frag_mask = &env->action_mask[MAX_PORTS];
     for (int f = 0; f < NUM_FRAGMENT_CHOICES; f++) {
-        frag_mask[f] = frag_has_valid_port[f] ? 1 : 0;
+        frag_mask[f] = (f < num_frags && frag_has_valid_port[f]) ? 1 : 0;
     }
 
-    // 3. Finalize action mask (index 28)
-    // Allowed ONLY if the molecule has grown past bare scaffold (>=16 atoms, >=2 attached fragments, MW >= 180)
-    // and has at least min_valency open reactive ports
+    // 3. Finalize action mask (index 64)
+    // Allowed if molecule has grown past bare scaffold or met min_valency
     if (empty_port_count >= env->targets.min_valency &&
-        env->graph.num_atoms >= 16 &&
-        env->graph.num_attached_fragments >= 2 &&
-        env->mechanics.molecular_weight >= 180.0f) {
+        (env->graph.num_atoms >= 16 && env->graph.num_attached_fragments >= 2 && env->mechanics.molecular_weight >= 180.0f)) {
         frag_mask[NUM_FRAGMENT_CHOICES] = 1; // Can finalize
     } else {
         frag_mask[NUM_FRAGMENT_CHOICES] = 0;
@@ -201,7 +193,7 @@ static inline void compute_observations(Env* env) {
     obs[idx++] = env->cdft_res.converged ? 1.0f : 0.0f;
     obs[idx++] = env->cdft_res.contact_ratio / 10.0f;
 
-    // 2. Open Port Geometric Vectors (16 * 4 = 64 floats)
+    // 2. Open Port Geometric Vectors (32 * 4 = 128 floats)
     for (int p = 0; p < MAX_PORTS; p++) {
         if (p < env->graph.num_ports) {
             obs[idx++] = env->graph.ports[p].normal.x;
@@ -233,9 +225,19 @@ static inline void compute_observations(Env* env) {
 static inline void c_reset(Env* env) {
     env->step_count = 0;
 
-    // Choose starting scaffold (0: Benzene, 1: Triphenylamine, 2: Adamantane)
-    env->current_scaffold_idx = rand_r(&env->rng) % 3;
-    init_base_scaffold(&env->graph, env->current_scaffold_idx);
+    if (env->lib.num_fragments == 0) {
+        init_default_fragment_library(&env->lib);
+    }
+
+    int scaffold_frag_idx = 0;
+    if (env->lib.num_scaffolds > 0) {
+        int s_idx = rand_r(&env->rng) % env->lib.num_scaffolds;
+        scaffold_frag_idx = env->lib.scaffold_indices[s_idx];
+    } else if (env->lib.num_fragments > 0) {
+        scaffold_frag_idx = 0;
+    }
+    env->current_scaffold_idx = scaffold_frag_idx;
+    init_base_scaffold_from_template(&env->graph, &env->lib.fragments[scaffold_frag_idx]);
     env->mechanics = evaluate_mechanics(&env->graph);
 
     // If targets are unset, assign balanced default targets
@@ -250,6 +252,10 @@ static inline void c_reset(Env* env) {
         env->targets.min_valency = 2;
         env->targets.sa_threshold = 4.5f;
         env->targets.sa_penalty_slope = 2.0f;
+        env->targets.target_shear_modulus_proxy = 0.0f;
+        env->targets.target_precursor_cost_usd = 50.0f;
+        env->targets.target_safety_tier_penalty = 1.0f;
+        env->targets.target_hydrophobic_contact_angle = 120.0f;
     }
 
     compute_observations(env);
@@ -270,11 +276,11 @@ static inline void c_step(Env* env) {
     bool final_step = false;
 
     // Check if agent triggered FINALIZE or hit step limit
-    if (selected_frag >= ACTION_FINALIZE || env->step_count >= MAX_EPISODE_STEPS) {
+    if (selected_frag >= ACTION_FINALIZE || (env->lib.num_fragments > 0 && selected_frag >= env->lib.num_fragments) || env->step_count >= MAX_EPISODE_STEPS) {
         final_step = true;
     } else {
-        // Execute SE(3) Rigid-Body Attachment
-        bool attached = rigid_body_attach(&env->graph, selected_port, selected_frag);
+        // Execute SE(3) Rigid-Body Attachment with runtime library
+        bool attached = rigid_body_attach_with_lib(&env->graph, &env->lib, selected_port, selected_frag);
         if (!attached) {
             // Invalid attachment attempted (penalize slightly)
             env->rewards[0] -= 0.10f;
@@ -367,6 +373,92 @@ static inline void c_step(Env* env) {
         bool is_novel = check_and_insert_hash(env, g_hash);
         float r_novelty = is_novel ? 1.0f : 0.0f;
 
+        // D. Vacuum-Hull Objectives (Ticket 03)
+        // 1. Nodal connectivity f_bar and shear modulus proxy
+        int junction_count = 0;
+        int junction_degree_sum = 0;
+        for (int i = 0; i < env->graph.num_atoms; i++) {
+            if (env->graph.atoms[i].atomic_number > 1) {
+                int deg = 0;
+                for (int b = 0; b < env->graph.num_bonds; b++) {
+                    if (env->graph.bonds[b].atom_u == i || env->graph.bonds[b].atom_v == i) deg++;
+                }
+                if (deg >= 3) {
+                    junction_count++;
+                    junction_degree_sum += deg;
+                }
+            }
+        }
+        float f_bar = (junction_count > 0) ? ((float)junction_degree_sum / (float)junction_count) : 2.0f;
+        float r_shear = 0.0f;
+        if (env->targets.target_shear_modulus_proxy > 0.0f) {
+            float f_bonus = (f_bar >= 2.5f) ? (2.0f * (f_bar - 2.0f)) : (-2.0f * (2.5f - f_bar));
+            r_shear = env->targets.target_shear_modulus_proxy * (
+                f_bonus +
+                2.5f * env->mechanics.aromatic_density +
+                1.5f * env->mechanics.pmi_linearity
+            );
+        }
+
+        // 2. Precursor Cost Proxy
+        float r_cost = 0.0f;
+        if (env->targets.target_precursor_cost_usd > 0.0f) {
+            float cost_sum = 0.0f;
+            int cost_count = 0;
+            if (env->current_scaffold_idx >= 0 && env->current_scaffold_idx < env->lib.num_fragments) {
+                cost_sum += env->lib.fragments[env->current_scaffold_idx].cost_usd_per_kg;
+                cost_count++;
+            }
+            for (int k = 0; k < env->graph.num_attached_fragments && k < MAX_FRAGMENTS; k++) {
+                int f_idx = env->graph.attached_frag_indices[k];
+                if (f_idx >= 0 && f_idx < env->lib.num_fragments) {
+                    cost_sum += env->lib.fragments[f_idx].cost_usd_per_kg;
+                    cost_count++;
+                }
+            }
+            float avg_cost = (cost_count > 0) ? (cost_sum / (float)cost_count) : 25.0f;
+            float target_cost = env->targets.target_precursor_cost_usd;
+            if (avg_cost <= target_cost) {
+                r_cost = 1.0f + tanhf(0.05f * (target_cost - avg_cost));
+            } else {
+                r_cost = -1.0f * ((avg_cost - target_cost) / (target_cost + 1.0f));
+            }
+        }
+
+        // 3. Safety Tier Penalty
+        float r_safety = 0.0f;
+        if (env->targets.target_safety_tier_penalty > 0.0f) {
+            int max_safety = 0;
+            if (env->current_scaffold_idx >= 0 && env->current_scaffold_idx < env->lib.num_fragments) {
+                if (env->lib.fragments[env->current_scaffold_idx].safety_tier > max_safety) {
+                    max_safety = env->lib.fragments[env->current_scaffold_idx].safety_tier;
+                }
+            }
+            for (int k = 0; k < env->graph.num_attached_fragments && k < MAX_FRAGMENTS; k++) {
+                int f_idx = env->graph.attached_frag_indices[k];
+                if (f_idx >= 0 && f_idx < env->lib.num_fragments) {
+                    if (env->lib.fragments[f_idx].safety_tier > max_safety) {
+                        max_safety = env->lib.fragments[f_idx].safety_tier;
+                    }
+                }
+            }
+            if (max_safety > 0) {
+                r_safety = -env->targets.target_safety_tier_penalty * (float)max_safety;
+            }
+        }
+
+        // 4. Hydrophobic Contact Angle Proxy (theta >= 120 deg)
+        float r_contact_angle = 0.0f;
+        if (env->targets.target_hydrophobic_contact_angle > 0.0f) {
+            float theta_proxy = 90.0f + 35.0f * env->cdft_res.contact_ratio - 0.15f * env->mechanics.tpsa_proxy;
+            float target_theta = env->targets.target_hydrophobic_contact_angle;
+            if (theta_proxy >= target_theta) {
+                r_contact_angle = 2.0f * tanhf(0.05f * (theta_proxy - target_theta));
+            } else {
+                r_contact_angle = -1.0f - 2.0f * tanhf(0.05f * (target_theta - theta_proxy));
+            }
+        }
+
         // Valence constraint penalty & Mechanical Obliteration
         int active_valency = 0;
         for (int p = 0; p < env->graph.num_ports; p++) {
@@ -380,6 +472,7 @@ static inline void c_step(Env* env) {
             r_tensile = 0.0f;
             r_toughness = 0.0f;
             r_lightweight = 0.0f;
+            r_shear = 0.0f;
             r_penalties += 10.0f * (float)(env->targets.min_valency - active_valency);
         }
 
@@ -389,6 +482,7 @@ static inline void c_step(Env* env) {
             r_tensile = 0.0f;
             r_toughness = 0.0f;
             r_lightweight = 0.0f;
+            r_shear = 0.0f;
             r_penalties += 15.0f * (1.0f - (float)env->graph.num_atoms / 16.0f);
         }
 
@@ -416,7 +510,7 @@ static inline void c_step(Env* env) {
             r_penalties -= r_sa; // Subtracting negative penalty adds to total penalties
         }
 
-        float total_reward = r_thermo + r_elasticity + r_tensile + r_toughness + r_lightweight + r_novelty - r_penalties;
+        float total_reward = r_thermo + r_elasticity + r_tensile + r_toughness + r_lightweight + r_novelty + r_shear + r_cost + r_safety + r_contact_angle - r_penalties;
         env->rewards[0] += total_reward;
 
         // Logging statistics
@@ -425,6 +519,10 @@ static inline void c_step(Env* env) {
         env->log.r_tensile += r_tensile;
         env->log.r_toughness += r_toughness;
         env->log.r_lightweight += r_lightweight;
+        env->log.r_shear += r_shear;
+        env->log.r_cost += r_cost;
+        env->log.r_safety += r_safety;
+        env->log.r_contact_angle += r_contact_angle;
         env->log.p_wall = env->cdft_res.p_wall_bar;
         env->log.omega_solv = env->cdft_res.omega_solv_kcal;
         env->log.sa_score = sa_score;
@@ -447,166 +545,5 @@ static inline void c_step(Env* env) {
     compute_observations(env);
     compute_action_mask(env);
 }
-
-// -------------------------------------------------------------
-// Interactive Raylib Visualizer (c_render)
-// -------------------------------------------------------------
-#ifndef NO_RAYLIB
-static inline void init_client(Env* env) {
-    if (env->client) return;
-    Client* c = (Client*)calloc(1, sizeof(Client));
-    c->camera.position = (Vector3){0.0f, -20.0f, 15.0f};
-    c->camera.target = (Vector3){0.0f, 0.0f, 0.0f};
-    c->camera.up = (Vector3){0.0f, 0.0f, 1.0f};
-    c->camera.fovy = 45.0f;
-    c->camera.projection = CAMERA_PERSPECTIVE;
-    c->camera_distance = 25.0f;
-    c->camera_azimuth = 0.0f;
-    c->camera_elevation = 0.35f;
-    env->client = c;
-}
-
-static inline void c_render(Env* env) {
-    if (!IsWindowReady()) {
-        SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
-        InitWindow(1280, 720, "dens-city: Multi-Objective RL Molecular Swarm");
-        SetTargetFPS(60);
-        init_client(env);
-    }
-
-    if (WindowShouldClose() || IsKeyDown(KEY_ESCAPE)) {
-        CloseWindow();
-        exit(0);
-    }
-
-    Client* c = env->client;
-    // Mouse drag camera rotation
-    Vector2 mouse_pos = GetMousePosition();
-    if (IsMouseButtonPressed(MOUSE_BUTTON_LEFT)) {
-        c->is_dragging = true;
-        c->last_mouse_pos = mouse_pos;
-    }
-    if (IsMouseButtonReleased(MOUSE_BUTTON_LEFT)) c->is_dragging = false;
-
-    if (c->is_dragging && IsMouseButtonDown(MOUSE_BUTTON_LEFT)) {
-        float dx = mouse_pos.x - c->last_mouse_pos.x;
-        float dy = mouse_pos.y - c->last_mouse_pos.y;
-        c->camera_azimuth -= dx * 0.005f;
-        c->camera_elevation = fmaxf(-1.4f, fminf(1.4f, c->camera_elevation + dy * 0.005f));
-        c->last_mouse_pos = mouse_pos;
-    }
-
-    float wheel = GetMouseWheelMove();
-    if (wheel != 0) {
-        c->camera_distance = fmaxf(5.0f, fminf(60.0f, c->camera_distance - wheel * 2.0f));
-    }
-
-    c->camera.position.x = c->camera_distance * cosf(c->camera_elevation) * sinf(c->camera_azimuth);
-    c->camera.position.y = -c->camera_distance * cosf(c->camera_elevation) * cosf(c->camera_azimuth);
-    c->camera.position.z = c->camera_distance * sinf(c->camera_elevation);
-
-    BeginDrawing();
-    ClearBackground((Color){18, 22, 28, 255});
-
-    // 1. 3D Molecular View
-    BeginMode3D(c->camera);
-    DrawGrid(20, 2.0f);
-
-    // Draw Bonds
-    for (int b = 0; b < env->graph.num_bonds; b++) {
-        int u = env->graph.bonds[b].atom_u;
-        int v = env->graph.bonds[b].atom_v;
-        if (u < env->graph.num_atoms && v < env->graph.num_atoms) {
-            Vector3 pu = (Vector3){env->graph.atoms[u].pos.x, env->graph.atoms[u].pos.y, env->graph.atoms[u].pos.z};
-            Vector3 pv = (Vector3){env->graph.atoms[v].pos.x, env->graph.atoms[v].pos.y, env->graph.atoms[v].pos.z};
-            DrawCylinderEx(pu, pv, 0.12f, 0.12f, 8, (Color){180, 180, 190, 255});
-        }
-    }
-
-    // Draw Atoms (CPK Colors)
-    for (int i = 0; i < env->graph.num_atoms; i++) {
-        const AtomSite* a = &env->graph.atoms[i];
-        Vector3 pos = (Vector3){a->pos.x, a->pos.y, a->pos.z};
-        Color cpk_color = (Color){150, 150, 150, 255};
-        float radius = 0.45f;
-
-        if (a->atomic_number == 1) { cpk_color = (Color){240, 240, 240, 255}; radius = 0.28f; } // H
-        else if (a->atomic_number == 6) { cpk_color = a->is_aromatic ? (Color){70, 70, 75, 255} : (Color){50, 50, 50, 255}; } // C
-        else if (a->atomic_number == 7) { cpk_color = (Color){45, 105, 225, 255}; } // N (Blue)
-        else if (a->atomic_number == 8) { cpk_color = (Color){220, 45, 45, 255}; }  // O (Red)
-        else if (a->atomic_number == 9) { cpk_color = (Color){115, 215, 75, 255}; } // F (Green)
-        else if (a->atomic_number == 16) { cpk_color = (Color){235, 205, 50, 255}; } // S (Yellow)
-
-        DrawSphere(pos, radius, cpk_color);
-    }
-
-    // Draw Open Ports
-    for (int p = 0; p < env->graph.num_ports; p++) {
-        if (env->graph.ports[p].state == PORT_STATE_EMPTY) {
-            Vector3 ppos = (Vector3){env->graph.ports[p].pos.x, env->graph.ports[p].pos.y, env->graph.ports[p].pos.z};
-            Vector3 pend = (Vector3){
-                ppos.x + env->graph.ports[p].normal.x * 1.0f,
-                ppos.y + env->graph.ports[p].normal.y * 1.0f,
-                ppos.z + env->graph.ports[p].normal.z * 1.0f
-            };
-            DrawLine3D(ppos, pend, (Color){0, 230, 230, 255});
-            DrawSphere(pend, 0.15f, (Color){0, 255, 255, 255});
-        }
-    }
-    EndMode3D();
-
-    // 2. HUD Telemetry & Radar Dashboard
-    DrawRectangle(20, 20, 360, 310, (Color){10, 14, 20, 220});
-    DrawRectangleLines(20, 20, 360, 310, (Color){60, 80, 110, 255});
-
-    DrawText("STAGE 1: CDFT SWARM AGENT", 35, 30, 16, (Color){0, 220, 220, 255});
-    DrawText(TextFormat("Atoms: %d | Bonds: %d | Ports: %d", env->graph.num_atoms, env->graph.num_bonds, env->graph.num_ports), 35, 55, 14, RAYWHITE);
-    DrawText(TextFormat("Molecular Weight: %.1f amu", env->mechanics.molecular_weight), 35, 75, 14, RAYWHITE);
-    DrawText(TextFormat("Rotatable Fraction: %.2f", env->mechanics.rotatable_bond_fraction), 35, 95, 14, RAYWHITE);
-    DrawText(TextFormat("PMI Linearity: %.2f", env->mechanics.pmi_linearity), 35, 115, 14, RAYWHITE);
-    DrawText(TextFormat("H-Bond Donors/Acceptors: %d / %d", env->mechanics.hbd_count, env->mechanics.hba_count), 35, 135, 14, RAYWHITE);
-    DrawText(TextFormat("Fract. Free Volume: %.2f", env->mechanics.fractional_free_volume), 35, 155, 14, RAYWHITE);
-
-    DrawLine(35, 180, 365, 180, (Color){80, 90, 110, 255});
-    DrawText("cDFT THERMODYNAMIC OBSERVABLES", 35, 190, 14, (Color){255, 180, 50, 255});
-    DrawText(TextFormat("Solvation Free Energy: %.2f kcal/mol", env->cdft_res.omega_solv_kcal), 35, 210, 14, RAYWHITE);
-    DrawText(TextFormat("Wall Contact Pressure: %.1f bar", env->cdft_res.p_wall_bar), 35, 230, 14, RAYWHITE);
-    DrawText(TextFormat("Liquid Packing eta: %.3f", env->cdft_res.packing_fraction), 35, 250, 14, RAYWHITE);
-    DrawText(TextFormat("Solver Status: %s (%d iters)", env->cdft_res.converged ? "CONVERGED" : "PENDING", env->cdft_res.iterations_taken), 35, 270, 14, env->cdft_res.converged ? GREEN : YELLOW);
-
-    // 3. Live 1D Density Profile rho(z) Graph Overlay
-    int graph_x = GetScreenWidth() - 360;
-    int graph_y = 20;
-    int graph_w = 340;
-    int graph_h = 180;
-    DrawRectangle(graph_x, graph_y, graph_w, graph_h, (Color){10, 14, 20, 220});
-    DrawRectangleLines(graph_x, graph_y, graph_w, graph_h, (Color){60, 80, 110, 255});
-    DrawText("1D Slit-Pore Density rho(z)", graph_x + 15, graph_y + 10, 14, (Color){0, 220, 220, 255});
-
-    float max_plot_rho = fmaxf(0.05f, env->cdft_res.peak_density * 1.2f);
-    for (int i = 0; i < N_GRID - 1; i++) {
-        float x1 = graph_x + 15 + (float)i * ((float)(graph_w - 30) / (float)N_GRID);
-        float x2 = graph_x + 15 + (float)(i + 1) * ((float)(graph_w - 30) / (float)N_GRID);
-        float y1 = graph_y + graph_h - 20 - (env->ctx.rho[i] / max_plot_rho) * (graph_h - 50);
-        float y2 = graph_y + graph_h - 20 - (env->ctx.rho[i + 1] / max_plot_rho) * (graph_h - 50);
-        DrawLine((int)x1, (int)y1, (int)x2, (int)y2, (Color){0, 255, 200, 255});
-    }
-
-    EndDrawing();
-}
-
-static inline void c_close(Env* env) {
-    if (IsWindowReady()) {
-        CloseWindow();
-    }
-    if (env->client) {
-        free(env->client);
-        env->client = NULL;
-    }
-}
-#else
-static inline void c_render(Env* env) { (void)env; }
-static inline void c_close(Env* env) { (void)env; }
-#endif
 
 #endif // CDFT_SWARM_H

@@ -252,24 +252,24 @@ static inline MechanicsProfile evaluate_mechanics(const MolecularGraph* graph) {
     }
 
     // Aromatic ring centroid π-π stacking score
-    Vec3 ring_centroids[8];
-    int ring_counts[8] = {0};
+    Vec3 ring_centroids[32];
+    int ring_counts[32] = {0};
     memset(ring_centroids, 0, sizeof(ring_centroids));
     for (int i = 0; i < n_atoms; i++) {
         int r_id = graph->atoms[i].ring_id;
-        if (r_id > 0 && r_id < 8 && graph->atoms[i].is_aromatic) {
+        if (r_id > 0 && r_id < 32 && graph->atoms[i].is_aromatic) {
             ring_centroids[r_id] = vec3_add(ring_centroids[r_id], graph->atoms[i].pos);
             ring_counts[r_id]++;
         }
     }
-    for (int r = 1; r < 8; r++) {
+    for (int r = 1; r < 32; r++) {
         if (ring_counts[r] > 0) {
             ring_centroids[r] = vec3_scale(ring_centroids[r], 1.0f / (float)ring_counts[r]);
         }
     }
-    for (int r1 = 1; r1 < 8; r1++) {
+    for (int r1 = 1; r1 < 32; r1++) {
         if (ring_counts[r1] == 0) continue;
-        for (int r2 = r1 + 1; r2 < 8; r2++) {
+        for (int r2 = r1 + 1; r2 < 32; r2++) {
             if (ring_counts[r2] == 0) continue;
             float r_dist = vec3_dist(ring_centroids[r1], ring_centroids[r2]);
             if (r_dist >= 3.2f && r_dist <= 5.8f) {
@@ -293,7 +293,7 @@ static inline MechanicsProfile evaluate_mechanics(const MolecularGraph* graph) {
     // 7. Synthetic Accessibility (SA) Score Proxy (calibrated to Ertl & Schuffenhauer SAScore scale 1.0 - 10.0)
     float ring_penalty = 0.0f;
     int num_unique_rings = 0;
-    for (int r = 1; r < 8; r++) {
+    for (int r = 1; r < 32; r++) {
         if (ring_counts[r] > 0) num_unique_rings++;
     }
     if (num_unique_rings > 1) ring_penalty = 0.35f * (float)(num_unique_rings - 1);

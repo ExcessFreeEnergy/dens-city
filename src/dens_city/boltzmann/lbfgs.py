@@ -1,19 +1,32 @@
 """
 Batched Quasi-Newton (L-BFGS) GPU Molecular Geometry Relaxation Solver for dens-city.
-
-Implements vectorized L-BFGS minimization with two-loop recursion, rolling history buffers,
-reverse-mode automatic differentiation in tinygrad for exact Cartesian force evaluation,
-batched Armijo backtracking line search, and per-molecule SIMD convergence masking.
+Pure on-device vectorized L-BFGS on canonical (B, N, D) persistent buffers with two-loop recursion,
+Armijo backtracking, per-molecule NaN/convergence/stall masking, and cached @TinyJit blocks.
 """
 
 from __future__ import annotations
 
-from collections import deque
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 from tinygrad import Tensor, TinyJit, dtypes
+
+from dens_city.runtime_helpers import clear_param_grads
+
+_LBFGS_SYNC_BLOCK = 5
+
+
+def _dot(a: Tensor, b: Tensor) -> Tensor:
+    return (a * b).sum(axis=(-2, -1), keepdim=True)
+
+
+def _is_finite(t: Tensor) -> Tensor:
+    return (t == t) * (t.abs() < 1e30)
+
+
+def _roll_hist(buf: Tensor, new_slice: Tensor, keep_hist: Tensor, m_hist: int) -> Tensor:
+    return Tensor.cat(buf[1:] * keep_hist, new_slice.unsqueeze(0), dim=0) if m_hist > 1 else new_slice.unsqueeze(0)
 
 
 @dataclass
@@ -29,13 +42,23 @@ class LBFGSResult:
     energy_history: List[np.ndarray]  # list of (B,) arrays
 
 
-class BatchedLBFGS:
-    """
-    Batched L-BFGS Quasi-Newton Geometry Optimizer.
+@dataclass
+class _LBFGSRunner:
+    energy_fn: Callable[[Tensor], Tensor]
+    x_buf: Tensor
+    u_buf: Tensor
+    g_buf: Tensor
+    mask_buf: Tensor
+    n_real_buf: Tensor
+    conv_buf: Tensor
+    rms_buf: Tensor
+    init_fn: Callable[[], Tuple[Tensor, Tensor, Tensor]]
+    step_fn: Callable[[], Tuple[Tensor, Tensor]]
+    block_fn: Callable[[], Tuple[Tensor, Tensor]]
 
-    Minimizes the potential energy surface U(X) for a batch of molecules (B, N, 3)
-    on the GPU using reverse-mode autograd forces and O(m * 3N) two-loop recursion.
-    """
+
+class BatchedLBFGS:
+    """Batched L-BFGS Quasi-Newton Geometry Optimizer on canonical (B, N, D) device buffers."""
 
     def __init__(
         self,
@@ -46,90 +69,176 @@ class BatchedLBFGS:
         c1: float = 1e-4,
         backtrack_factor: float = 0.5,
         max_line_search_steps: int = 8,
+        max_step: float = 0.20,
         verbose: bool = False,
         use_jit: bool = True,
     ):
-        """
-        Args:
-            m: History size for L-BFGS displacement and gradient difference vectors.
-            max_iter: Maximum optimization iterations.
-            grad_tol: RMS force convergence threshold per active atom (in units of K/Å or reduced).
-            lr: Base initial step size.
-            c1: Armijo condition sufficient decrease parameter.
-            backtrack_factor: Step reduction multiplier during line search.
-            max_line_search_steps: Maximum backtracking evaluations per iteration.
-            verbose: If True, prints iteration progress.
-            use_jit: If True, compiles energy and analytical force evaluation into a TinyJit execution graph.
-        """
-        self.m = max(1, int(m))
-        self.max_iter = max(1, int(max_iter))
-        self.grad_tol = float(grad_tol)
-        self.lr = float(lr)
-        self.c1 = float(c1)
-        self.backtrack_factor = float(backtrack_factor)
-        self.max_line_search_steps = int(max_line_search_steps)
-        self.verbose = bool(verbose)
-        self.use_jit = bool(use_jit)
+        self.m, self.max_iter = max(1, int(m)), max(1, int(max_iter))
+        self.grad_tol, self.lr, self.c1 = float(grad_tol), float(lr), float(c1)
+        self.backtrack_factor, self.max_line_search_steps = float(backtrack_factor), int(max_line_search_steps)
+        self.max_step, self.verbose, self.use_jit = max(1e-4, float(max_step)), bool(verbose), bool(use_jit)
+        self._runner_cache: Dict[Tuple[int, int, int, int, int, bool], _LBFGSRunner] = {}
 
-    def _eval_energy_and_grad(
-        self,
-        energy_fn: Callable[[Tensor], Tensor],
-        x_flat: np.ndarray,
-        atom_mask_3d: np.ndarray,
-        shape_3d: Tuple[int, int, int],
-        jit_eval_fn: Optional[Callable[[Tensor], Tuple[Tensor, Tensor]]] = None,
-        x_buf: Optional[Tensor] = None,
-    ) -> Tuple[np.ndarray, np.ndarray]:
-        """
-        Evaluates potential energy U(X) and analytical autograd Cartesian forces g = grad(U).
+    @staticmethod
+    def _clear_energy_param_grads(energy_fn: Callable[[Tensor], Tensor]) -> None:
+        clear_param_grads(getattr(energy_fn, "egnn_ff", None))
 
-        Args:
-            energy_fn: MicroscopicEnergy callable accepting Tensor of shape (B, N, 3).
-            x_flat: NumPy array of shape (B, 3N).
-            atom_mask_3d: NumPy array of shape (B, N, 3).
-            shape_3d: Tuple (B, N, 3).
-            jit_eval_fn: Optional pre-compiled TinyJit evaluator mapping Tensor(x_3d) -> (u, grad).
-            x_buf: Optional pre-allocated persistent static device buffer for in-place .assign().
+    def _get_or_build_runner(self, energy_fn: Callable[[Tensor], Tensor], B: int, N: int, D: int) -> _LBFGSRunner:
+        key = (id(energy_fn), getattr(energy_fn, "_buffer_version", 0), B, N, D, self.use_jit)
+        cached = self._runner_cache.get(key)
+        if cached is not None and cached.energy_fn is energy_fn:
+            return cached
 
-        Returns:
-            Tuple of (energies (B,), gradients (B, 3N)).
-        """
-        B, N, _ = shape_3d
-        x_3d = x_flat.reshape(B, N, 3)
+        m_hist, grad_tol, lr_init, c1, bt, max_ls = (
+            self.m,
+            self.grad_tol,
+            self.lr,
+            self.c1,
+            self.backtrack_factor,
+            self.max_line_search_steps,
+        )
+        eff_max_step = self.max_step / max(1.0, lr_init)
+        use_decoupled_forces = hasattr(energy_fn, "egnn_ff") and hasattr(energy_fn, "compute_forces")
 
-        if jit_eval_fn is not None and x_buf is not None:
-            # Explicitly drop previous gradient reference prior to .assign() and backward pass
-            x_buf.grad = None
-            x_buf.assign(Tensor(x_3d)).realize()
-            x_buf.requires_grad = True
-            u_b, g_tensor = jit_eval_fn(x_buf)
-            energies = u_b.numpy().astype(np.float32)
-            grad_3d = g_tensor.numpy() if g_tensor is not None else np.zeros_like(x_3d)
-            x_buf.grad = None
-        elif jit_eval_fn is not None:
-            x_tensor = Tensor(x_3d)
-            x_tensor.requires_grad = True
-            u_b, g_tensor = jit_eval_fn(x_tensor)
-            energies = u_b.numpy().astype(np.float32)
-            grad_3d = g_tensor.numpy() if g_tensor is not None else np.zeros_like(x_3d)
-            x_tensor.grad = None
-        else:
-            x_tensor = Tensor(x_3d)
-            x_tensor.requires_grad = True
-            u_b = energy_fn(x_tensor)  # (B,)
-            u_sum = u_b.sum()
-            u_sum.backward()
-            energies = u_b.numpy().astype(np.float32)
-            grad_3d = x_tensor.grad.numpy() if x_tensor.grad is not None else np.zeros_like(x_3d)
-            x_tensor.grad = None
+        x_buf, g_buf = Tensor.zeros(B, N, D, dtype=dtypes.float32), Tensor.zeros(B, N, D, dtype=dtypes.float32)
+        u_buf, conv_buf, rms_buf = (Tensor.zeros(B, dtype=dtypes.float32) for _ in range(3))
+        mask_buf = Tensor.ones(B, N, 1, dtype=dtypes.float32)
+        n_real_buf = Tensor.full((B, 1, 1), float(N), dtype=dtypes.float32)
+        s_hist_buf, y_hist_buf = (Tensor.zeros(m_hist, B, N, D, dtype=dtypes.float32) for _ in range(2))
+        rho_hist_buf = Tensor.zeros(m_hist, B, 1, 1, dtype=dtypes.float32)
+        Tensor.realize(
+            x_buf, u_buf, g_buf, mask_buf, n_real_buf, conv_buf, rms_buf, s_hist_buf, y_hist_buf, rho_hist_buf
+        )
 
-        # Strictly mask out forces on dummy/padding atoms
-        grad_3d = grad_3d * atom_mask_3d
-        # Replace any potential NaNs/Infs with zero to preserve optimizer robustness
-        grad_3d = np.nan_to_num(grad_3d, nan=0.0, posinf=0.0, neginf=0.0)
+        def _eval_u_and_g(x_3d: Tensor) -> Tuple[Tensor, Tensor, Tensor]:
+            if use_decoupled_forces:
+                u_raw, forces_3d = energy_fn.compute_forces(x_3d.detach())  # type: ignore[attr-defined]
+                u, grad_3d = u_raw.reshape(B), -forces_3d.reshape(B, N, D)
+            else:
+                x_in = x_3d.detach()
+                x_in.requires_grad = True
+                u = energy_fn(x_in).reshape(B)
+                [grad_3d] = u.sum().gradient(x_in)
+            g_m = (mask_buf > 0.5).where(grad_3d, 0.0)
+            mol_fin = (
+                _is_finite(u).cast(dtypes.float32) * _is_finite(g_m).cast(dtypes.float32).flatten(1).min(axis=-1)
+            ) > 0.5
+            return u, mol_fin.reshape(B, 1, 1).where(g_m, 0.0), mol_fin
 
-        grad_flat = grad_3d.reshape(B, -1).astype(np.float32)
-        return energies, grad_flat
+        def _init_fn() -> Tuple[Tensor, Tensor, Tensor]:
+            u0, g0, fin0 = _eval_u_and_g(x_buf)
+            rms0 = (_dot(g0, g0) / n_real_buf).sqrt().reshape(B)
+            conv0 = (fin0 * (rms0 < grad_tol)).cast(dtypes.float32)
+            Tensor.realize(
+                u_buf.assign(u0.detach()),
+                g_buf.assign(g0.detach()),
+                rms_buf.assign(rms0.detach()),
+                conv_buf.assign(conv0.detach()),
+                s_hist_buf.assign(Tensor.zeros(m_hist, B, N, D, dtype=dtypes.float32)),
+                y_hist_buf.assign(Tensor.zeros(m_hist, B, N, D, dtype=dtypes.float32)),
+                rho_hist_buf.assign(Tensor.zeros(m_hist, B, 1, 1, dtype=dtypes.float32)),
+            )
+            return u_buf, conv_buf, rms_buf
+
+        def _one_lbfgs_step(return_snaps: bool = False) -> Tuple[Tensor, Tensor]:
+            active = (1.0 - conv_buf).reshape(B, 1, 1)
+            q, alphas = g_buf, []
+            for idx in range(m_hist - 1, -1, -1):
+                alpha_i = rho_hist_buf[idx] * _dot(s_hist_buf[idx], q)
+                alphas.append(alpha_i)
+                q = q - alpha_i * y_hist_buf[idx]
+            sy_last = _dot(s_hist_buf[m_hist - 1], y_hist_buf[m_hist - 1])
+            yy_last = _dot(y_hist_buf[m_hist - 1], y_hist_buf[m_hist - 1])
+            gamma = ((sy_last > 1e-8) * (yy_last > 1e-12)).where((sy_last / (yy_last + 1e-12)).clip(1e-4, 1e4), 1.0)
+            r = gamma * q
+            for idx in range(m_hist):
+                r = r + s_hist_buf[idx] * (alphas[m_hist - 1 - idx] - rho_hist_buf[idx] * _dot(y_hist_buf[idx], r))
+
+            descent_dir = -r * mask_buf
+            g_dot_d = _dot(g_buf, descent_dir)
+            descent_dir = (((g_dot_d >= 0.0) + (g_dot_d != g_dot_d)) > 0).where(-g_buf * mask_buf, descent_dir)
+            max_disp = (
+                (descent_dir * descent_dir).sum(axis=-1, keepdim=True).maximum(1e-12).sqrt().max(axis=1, keepdim=True)
+            )
+            descent_dir = descent_dir * (eff_max_step / max_disp.maximum(1e-6)).minimum(1.0)
+            g_dot_d = _dot(g_buf, descent_dir)
+
+            step_sizes = Tensor.full((B, 1, 1), lr_init, dtype=dtypes.float32)
+            accepted, accepted_x, best_x, best_u = conv_buf > 0.5, x_buf, x_buf, u_buf
+            for _ in range(max_ls):
+                x_trial = x_buf + (step_sizes * descent_dir * active)
+                u_trial = energy_fn(x_trial).reshape(B)
+                u_fin = _is_finite(u_trial)
+                newly_acc = (
+                    u_fin
+                    * (u_trial <= u_buf + c1 * step_sizes.reshape(B) * g_dot_d.reshape(B))
+                    * accepted.logical_not()
+                )
+                accepted_x = newly_acc.reshape(B, 1, 1).where(x_trial, accepted_x)
+                accepted = (accepted + newly_acc) > 0
+                improved = u_fin * (u_trial < best_u) * (conv_buf < 0.5)
+                best_u, best_x = improved.where(u_trial, best_u), improved.reshape(B, 1, 1).where(x_trial, best_x)
+                step_sizes = accepted.reshape(B, 1, 1).where(step_sizes, step_sizes * bt)
+
+            x_next = (active > 0.5).where(accepted.reshape(B, 1, 1).where(accepted_x, best_x), x_buf)
+            if use_decoupled_forces:
+                x_next = x_next.realize()
+
+            u_next, g_next, fin_next = _eval_u_and_g(x_next)
+            rms_next = (_dot(g_next, g_next) / n_real_buf).sqrt().reshape(B)
+            conv_next = (fin_next * (rms_next < grad_tol)).cast(dtypes.float32)
+            fin_3d = fin_next.reshape(B, 1, 1)
+            x_safe, u_safe = fin_3d.where(x_next, x_buf), fin_next.where(u_next, u_buf)
+            g_safe, rms_safe = fin_3d.where(g_next, g_buf), fin_next.where(rms_next, rms_buf)
+            conv_safe = fin_next.where(conv_next, conv_buf)
+
+            s_k, y_k = (x_safe - x_buf) * mask_buf, (g_safe - g_buf) * mask_buf
+            sy_k = _dot(s_k, y_k)
+            valid_curv = (sy_k > 1e-8) * (active > 0.5) * fin_3d
+            rho_k = valid_curv.where(1.0 / (sy_k + 1e-12), 0.0)
+            stalled = (active > 0.5) * (s_k.abs().max(axis=(-2, -1), keepdim=True) <= 1e-12)
+            keep_hist = (1.0 - stalled.cast(dtypes.float32)).reshape(1, B, 1, 1)
+
+            assigns = [
+                x_buf.assign(x_safe.detach()),
+                u_buf.assign(u_safe.detach()),
+                g_buf.assign(g_safe.detach()),
+                rms_buf.assign(rms_safe.detach()),
+                conv_buf.assign(conv_safe.detach()),
+                s_hist_buf.assign(_roll_hist(s_hist_buf, valid_curv.where(s_k, 0.0), keep_hist, m_hist).detach()),
+                y_hist_buf.assign(_roll_hist(y_hist_buf, valid_curv.where(y_k, 0.0), keep_hist, m_hist).detach()),
+                rho_hist_buf.assign(_roll_hist(rho_hist_buf, rho_k, keep_hist, m_hist).detach()),
+            ]
+            if return_snaps:
+                u_snap, c_snap = u_safe.detach().clone(), conv_safe.min().detach()
+                Tensor.realize(*assigns, u_snap, c_snap)
+                return u_snap, c_snap
+            Tensor.realize(*assigns)
+            return u_buf, conv_buf
+
+        def _block_fn() -> Tuple[Tensor, Tensor]:
+            snaps = [_one_lbfgs_step(return_snaps=True) for _ in range(_LBFGS_SYNC_BLOCK)]
+            u_stack, c_stack = Tensor.stack(*(s[0] for s in snaps), dim=0), Tensor.stack(*(s[1] for s in snaps), dim=0)
+            Tensor.realize(u_stack, c_stack)
+            return u_stack, c_stack
+
+        runner = _LBFGSRunner(
+            energy_fn=energy_fn,
+            x_buf=x_buf,
+            u_buf=u_buf,
+            g_buf=g_buf,
+            mask_buf=mask_buf,
+            n_real_buf=n_real_buf,
+            conv_buf=conv_buf,
+            rms_buf=rms_buf,
+            init_fn=TinyJit(_init_fn) if self.use_jit else _init_fn,
+            step_fn=TinyJit(_one_lbfgs_step) if self.use_jit else _one_lbfgs_step,
+            block_fn=TinyJit(_block_fn) if self.use_jit else _block_fn,
+        )
+        if len(self._runner_cache) >= 8:
+            self._runner_cache.clear()
+        self._runner_cache[key] = runner
+        return runner
 
     def minimize(
         self,
@@ -137,231 +246,59 @@ class BatchedLBFGS:
         x_init: Union[np.ndarray, Tensor],
         atom_mask: Optional[Union[np.ndarray, Tensor]] = None,
     ) -> LBFGSResult:
-        """
-        Executes batched L-BFGS geometry optimization on 3D coordinates.
-
-        Args:
-            energy_fn: MicroscopicEnergy callable accepting (B, N, 3) Tensor.
-            x_init: Initial 3D Cartesian coordinates (B, N, 3) or (N, 3).
-            atom_mask: Atom presence mask (B, N) or (N,); 1.0 for real atoms, 0.0 for dummy.
-
-        Returns:
-            LBFGSResult containing relaxed coordinates, energies, and convergence info.
-        """
-        # 1. Normalize input tensors and dimensions
-        if isinstance(x_init, Tensor):
-            x_arr = x_init.numpy().copy().astype(np.float32)
-        else:
-            x_arr = np.asarray(x_init, dtype=np.float32).copy()
-
-        if len(x_arr.shape) == 2:
-            x_arr = x_arr[np.newaxis, ...]  # (1, N, 3)
-
+        """Executes batched L-BFGS geometry optimization purely on-device with amortized syncs."""
+        x_arr = (x_init.numpy() if isinstance(x_init, Tensor) else np.asarray(x_init)).astype(np.float32, copy=True)
+        x_arr = x_arr[np.newaxis, ...] if x_arr.ndim == 2 else x_arr
         B, N, D = x_arr.shape
-        dim = N * D
-
         if atom_mask is not None:
-            if isinstance(atom_mask, Tensor):
-                mask_2d = atom_mask.numpy().astype(np.float32)
-            else:
-                mask_2d = np.asarray(atom_mask, dtype=np.float32)
-            if len(mask_2d.shape) == 1:
-                mask_2d = mask_2d[np.newaxis, ...]
+            mask_2d = (atom_mask.numpy() if isinstance(atom_mask, Tensor) else np.asarray(atom_mask)).astype(np.float32)
+            mask_2d = mask_2d[np.newaxis, ...] if mask_2d.ndim == 1 else mask_2d
         else:
             mask_2d = np.ones((B, N), dtype=np.float32)
 
-        atom_mask_3d = mask_2d[:, :, np.newaxis].repeat(3, axis=-1)  # (B, N, 3)
-        atom_mask_flat = atom_mask_3d.reshape(B, dim)
-        n_real_per_mol = np.maximum(1.0, mask_2d.sum(axis=-1, keepdims=True))  # (B, 1)
-
-        # 2. Setup persistent static device buffers for TinyJit execution
-        x_buf = None
-        x_trial_buf = None
-        jit_eval_grad = None
-        jit_eval_trial = None
-        if self.use_jit:
-            x_buf = Tensor.zeros(B, N, D, dtype=dtypes.float32).realize()
-            x_trial_buf = Tensor.zeros(B, N, D, dtype=dtypes.float32).realize()
-
-            def _step_grad(xt: Tensor) -> Tuple[Tensor, Tensor]:
-                u = energy_fn(xt)
-                u.sum().backward()
-                g = xt.grad if xt.grad is not None else Tensor.zeros_like(xt)
-                return u.realize(), g.realize()
-
-            jit_eval_grad = TinyJit(_step_grad)
-
-            def _step_trial(xt: Tensor) -> Tensor:
-                u = energy_fn(xt)
-                return u.realize()
-
-            jit_eval_trial = TinyJit(_step_trial)
-
-        x_curr = x_arr.reshape(B, dim)
-        u_curr, g_curr = self._eval_energy_and_grad(
-            energy_fn, x_curr, atom_mask_3d, (B, N, D), jit_eval_fn=jit_eval_grad, x_buf=x_buf
+        runner = self._get_or_build_runner(energy_fn, B, N, D)
+        Tensor.realize(
+            runner.x_buf.assign(Tensor(x_arr, dtype=dtypes.float32)),
+            runner.mask_buf.assign(Tensor(mask_2d[:, :, np.newaxis], dtype=dtypes.float32)),
+            runner.n_real_buf.assign(
+                Tensor(np.maximum(1.0, mask_2d.sum(axis=-1)).reshape(B, 1, 1).astype(np.float32), dtype=dtypes.float32)
+            ),
         )
-        u_init = u_curr.copy()
 
-        energy_history = [u_curr.copy()]
+        u0_t, conv0_t, _ = runner.init_fn()
+        u_init = u0_t.numpy().copy().astype(np.float32)
+        all_converged = bool(np.all(conv0_t.numpy() > 0.5))
+        energy_history: List[np.ndarray] = [u_init.copy()]
+        total_steps = 0
 
-        # Rolling history buffers for two-loop recursion: deque of length m
-        s_history: deque[np.ndarray] = deque(maxlen=self.m)
-        y_history: deque[np.ndarray] = deque(maxlen=self.m)
-        rho_history: deque[np.ndarray] = deque(maxlen=self.m)
-
-        converged = np.zeros(B, dtype=bool)
-        rms_forces = np.zeros(B, dtype=np.float32)
-
-        # 3. Main Quasi-Newton Optimization Loop
-        total_steps_taken = 0
-        for step in range(self.max_iter):
-            total_steps_taken = step + 1
-
-            # Compute RMS force per active atom: sqrt(sum(g_i^2) / N_real)
-            g_sq_sum = (g_curr**2).sum(axis=-1, keepdims=True)  # (B, 1)
-            rms_f = np.sqrt(g_sq_sum / n_real_per_mol).reshape(B)  # (B,)
-            rms_forces = rms_f.copy()
-
-            # Update per-molecule convergence mask
-            converged = rms_f < self.grad_tol
-            if np.all(converged):
-                if self.verbose:
-                    print(
-                        f"  [L-BFGS] All {B} molecules converged at step {step + 1} (Max RMS Force: {rms_f.max():.2e})"
-                    )
-                break
-
-            active_mask = (~converged).astype(np.float32)[:, np.newaxis]  # (B, 1)
-
-            # 4. Two-Loop L-BFGS Recursion to construct descent direction p_k = -H_k * g_k
-            q = g_curr.copy()
-            alphas: List[np.ndarray] = []
-
-            # Backward loop over history
-            for s_i, y_i, rho_i in zip(reversed(s_history), reversed(y_history), reversed(rho_history)):
-                # alpha_i = rho_i * (s_i^T * q)
-                alpha_i = rho_i * (s_i * q).sum(axis=-1, keepdims=True)  # (B, 1)
-                alphas.append(alpha_i)
-                q = q - alpha_i * y_i
-
-            # Initial Hessian scaling: gamma_k = (s_{k-1}^T * y_{k-1}) / (y_{k-1}^T * y_{k-1})
-            if len(s_history) > 0:
-                s_last = s_history[-1]
-                y_last = y_history[-1]
-                sy = (s_last * y_last).sum(axis=-1, keepdims=True)
-                yy = (y_last * y_last).sum(axis=-1, keepdims=True)
-                gamma = np.where(yy > 1e-12, sy / (yy + 1e-12), 1.0)
-                # Keep gamma positive and well-conditioned
-                gamma = np.clip(gamma, 1e-4, 1e4)
-            else:
-                gamma = np.ones((B, 1), dtype=np.float32)
-
-            r = gamma * q
-
-            # Forward loop over history
-            for s_i, y_i, rho_i, alpha_i in zip(s_history, y_history, rho_history, reversed(alphas)):
-                # beta_i = rho_i * (y_i^T * r)
-                beta_i = rho_i * (y_i * r).sum(axis=-1, keepdims=True)
-                r = r + s_i * (alpha_i - beta_i)
-
-            descent_dir = -r * atom_mask_flat
-
-            # Verify descent property: g_k^T * d_k must be strictly negative
-            g_dot_d = (g_curr * descent_dir).sum(axis=-1, keepdims=True)  # (B, 1)
-            bad_dir = (g_dot_d >= 0.0) | np.isnan(g_dot_d)
-            if np.any(bad_dir):
-                # Fallback to steepest descent for non-descent batch items
-                descent_dir = np.where(bad_dir, -g_curr * atom_mask_flat, descent_dir)
-                g_dot_d = (g_curr * descent_dir).sum(axis=-1, keepdims=True)
-
-            # Trust-region clamp: limit maximum single-atom displacement to 0.2 Å
-            max_disp_per_mol = np.linalg.norm(descent_dir.reshape(B, N, D), axis=-1).max(
-                axis=-1, keepdims=True
-            )  # (B, 1)
-            disp_scale = np.minimum(1.0, 0.20 / np.maximum(1e-6, max_disp_per_mol))
-            descent_dir = descent_dir * disp_scale
-            g_dot_d = (g_curr * descent_dir).sum(axis=-1, keepdims=True)
-
-            # 5. Batched Armijo Backtracking Line Search
-            step_sizes = np.full((B, 1), self.lr, dtype=np.float32)
-            accepted = np.zeros(B, dtype=bool)
-            best_u_trial = u_curr.copy()
-            best_x_trial = x_curr.copy()
-
-            for _ in range(self.max_line_search_steps):
-                x_trial = x_curr + (step_sizes * descent_dir * active_mask)
-                # Evaluate trial energy (without autograd graph)
-                x_trial_3d = x_trial.reshape(B, N, D)
-                if jit_eval_trial is not None and x_trial_buf is not None:
-                    x_trial_buf.assign(Tensor(x_trial_3d)).realize()
-                    u_trial = jit_eval_trial(x_trial_buf).numpy().astype(np.float32)
-                elif jit_eval_trial is not None:
-                    u_trial = jit_eval_trial(Tensor(x_trial_3d)).numpy().astype(np.float32)
-                else:
-                    u_trial = energy_fn(Tensor(x_trial_3d)).numpy().astype(np.float32)
-
-                # Sufficient decrease: U(x + alpha * d) <= U(x) + c1 * alpha * (g^T * d)
-                target_u = u_curr + (self.c1 * step_sizes.reshape(B) * g_dot_d.reshape(B))
-                sufficient_decrease = (u_trial <= target_u) | converged
-
-                # Record best decreasing state
-                improved = (u_trial < best_u_trial) & (~converged)
-                if np.any(improved):
-                    best_u_trial = np.where(improved, u_trial, best_u_trial)
-                    best_x_trial = np.where(improved[:, np.newaxis], x_trial, best_x_trial)
-
-                accepted = accepted | sufficient_decrease
-
-                if np.all(accepted):
-                    best_x_trial = x_trial
+        if not all_converged:
+            n_blocks, rem = divmod(self.max_iter, _LBFGS_SYNC_BLOCK)
+            for _ in range(n_blocks):
+                u_blk, c_blk = runner.block_fn()
+                u_np, c_np = u_blk.numpy(), c_blk.numpy()
+                for s_i in range(_LBFGS_SYNC_BLOCK):
+                    total_steps += 1
+                    energy_history.append(u_np[s_i].copy().astype(np.float32))
+                    if float(c_np[s_i]) > 0.5:
+                        all_converged = True
+                        break
+                if all_converged:
                     break
+            if not all_converged:
+                for _ in range(rem):
+                    u_s, c_s = runner.step_fn()
+                    total_steps += 1
+                    energy_history.append(u_s.numpy().copy().astype(np.float32))
+                    if bool(np.all(c_s.numpy() > 0.5)):
+                        break
 
-                # Backtrack step size for non-accepted active molecules
-                backtrack_mask = (~accepted)[:, np.newaxis]
-                step_sizes = np.where(backtrack_mask, step_sizes * self.backtrack_factor, step_sizes)
-
-            # Use best discovered decreasing position (guaranteeing monotonic non-increase)
-            x_next = np.where(active_mask, best_x_trial, x_curr)
-
-            # Re-evaluate new energy and gradient at accepted position
-            u_next, g_next = self._eval_energy_and_grad(
-                energy_fn, x_next, atom_mask_3d, (B, N, D), jit_eval_fn=jit_eval_grad, x_buf=x_buf
-            )
-
-            # 6. Update rolling history buffers for active molecules
-            s_k = (x_next - x_curr) * atom_mask_flat
-            y_k = (g_next - g_curr) * atom_mask_flat
-            sy_k = (s_k * y_k).sum(axis=-1, keepdims=True)  # (B, 1)
-
-            # Only store curvature pairs if positive curvature is satisfied: s^T * y > 1e-8
-            valid_curv = (sy_k > 1e-8) & active_mask.astype(bool)
-            rho_k = np.where(valid_curv, 1.0 / (sy_k + 1e-12), 0.0).astype(np.float32)
-
-            s_history.append(s_k)
-            y_history.append(y_k)
-            rho_history.append(rho_k)
-
-            # Advance state
-            x_curr = x_next
-            u_curr = u_next
-            g_curr = g_next
-            energy_history.append(u_curr.copy())
-
-            if self.verbose and (step % 10 == 0 or step == self.max_iter - 1):
-                print(
-                    f"  [L-BFGS Step {step + 1:03d}/{self.max_iter}] "
-                    f"Mean U: {u_curr.mean():.2f} K | Min U: {u_curr.min():.2f} K | "
-                    f"Max RMS Force: {rms_forces.max():.2e} | Converged: {converged.sum()}/{B}"
-                )
-
-        x_relaxed_3d = x_curr.reshape(B, N, D)
+        self._clear_energy_param_grads(energy_fn)
         return LBFGSResult(
-            x_relaxed=x_relaxed_3d,
-            final_energies=u_curr,
+            x_relaxed=runner.x_buf.numpy().copy().astype(np.float32),
+            final_energies=runner.u_buf.numpy().copy().astype(np.float32),
             initial_energies=u_init,
-            iterations_taken=total_steps_taken,
-            converged=converged,
-            rms_forces=rms_forces,
+            iterations_taken=total_steps,
+            converged=(runner.conv_buf.numpy() > 0.5).copy(),
+            rms_forces=runner.rms_buf.numpy().copy().astype(np.float32),
             energy_history=energy_history,
         )

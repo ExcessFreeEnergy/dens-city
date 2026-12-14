@@ -1,29 +1,75 @@
 """
-Universal Solvation Benchmark Dataset Abstraction Layer.
-Provides standardized protocols and dataset implementations for FreeSolv (aqueous single-solvent)
-and Solv@TUM / Solvatum (non-aqueous multi-solvent ~6,200 pairs), supporting arbitrary molecular
-benchmarking, dynamic .mol2 generation, and coupled simulation verification.
+Unified Solvation Benchmark Dataset Loader & Format Adapters.
+Unifies FreeSolv, Solv@TUM (Solvatum), and arbitrary CSV/TSV/JSON/JSONL/SDF datasets
+behind a single `SolvationDataset` loader and `DatasetFormatAdapter` seam.
 """
 
 from __future__ import annotations
 
+import csv
+import json
+import logging
 import pickle
 import re
-import shutil
 import tarfile
-from abc import ABC, abstractmethod
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Protocol, Sequence
 
-from dens_city.utils.materials import Material, MaterialLoader
-from dens_city.utils.solvents import get_solvent_dielectric, normalize_solvent_name
+from dens_city.runtime_helpers import atomic_copy_file, atomic_write_text
+from dens_city.utils.materials import Material
+from dens_city.utils.mol2 import MaterialLoader, format_mol2
+from dens_city.utils.solvents import get_solvent_dielectric, get_solvent_properties, normalize_solvent_name
 
-# Standard gas constant and standard state temperature conversion:
-# Delta G_solv = -ln(10) * R * T * log10(K)
-# At T = 298.15 K and R = 1.98720425864083e-3 kcal/(mol*K):
-# Prefactor = ln(10) * R * T approx 1.364233 kcal/mol
+logger = logging.getLogger(__name__)
 RT_LN10_KCAL_MOL: float = 1.36423297
+
+_FIELD_ALIASES: Dict[str, tuple[str, ...]] = {
+    "solute_id": (
+        "solute_id",
+        "id",
+        "compound_id",
+        "mol_id",
+        "molecule_id",
+        "cid",
+        "_name",
+        "name",
+        "compound",
+        "solute",
+    ),
+    "solute_name": (
+        "solute_name",
+        "compound_name",
+        "molecule_name",
+        "mol_name",
+        "iupac",
+        "iupac_name",
+        "common_name",
+        "name",
+        "compound",
+        "title",
+    ),
+    "smiles": ("smiles", "canonical_smiles", "smiles_str", "structure", "smiles_string", "isosmiles", "mol"),
+    "solvent": ("solvent", "solvent_name", "solvent_id", "solv", "solvent_formula"),
+    "dielectric": ("solvent_dielectric", "dielectric", "epsilon", "epsilon_r", "eps", "dielectric_constant"),
+    "expt_dg": (
+        "expt",
+        "expt_dg_solv",
+        "expt_dg",
+        "dg",
+        "dg_solv",
+        "delta_g",
+        "dg_solv_expt",
+        "experimental",
+        "expt_val",
+        "calc_dg_solv_expt",
+        "f_expt",
+    ),
+    "uncertainty": ("expt_uncertainty", "uncertainty", "dexpt", "dcalc", "error", "std", "sem", "sigma"),
+    "calc_dg": ("calc", "calc_dg_solv", "calc_dg", "baseline", "gaff"),
+    "charge": ("charge", "formal_charge", "net_charge"),
+}
 
 
 @dataclass
@@ -35,452 +81,674 @@ class SolvationBenchmarkEntry:
     solvent_name: str
     solvent_dielectric: float
     expt_dG_solv: float  # kcal/mol
-    expt_uncertainty: Optional[float] = None  # kcal/mol
-    calc_dG_solv: Optional[float] = None  # Baseline computational free energy (e.g. GAFF)
+    expt_uncertainty: Optional[float] = None
+    calc_dG_solv: Optional[float] = None
     smiles: Optional[str] = None
     formula: Optional[str] = None
     charge: float = 0.0
     properties: Dict[str, Any] = field(default_factory=dict)
 
 
-class BenchmarkDataset(ABC):
-    """Abstract Base Class for universal solvation datasets."""
-
-    def __init__(self, name: str, db_path: Optional[Path] = None, repo_root: Optional[Path] = None):
-        self.name = name.lower()
-        self.repo_root = repo_root or Path.cwd()
-        self.db_path = db_path
-
-    @abstractmethod
-    def load_entries(self) -> List[SolvationBenchmarkEntry]:
-        """Loads and returns all solute-solvent benchmark entries."""
-        pass
-
-    @abstractmethod
-    def get_unique_solutes(self) -> Dict[str, Dict[str, Any]]:
-        """Returns map of unique solute_id -> metadata dictionary."""
-        pass
-
-    @abstractmethod
-    def get_unique_solvents(self) -> List[str]:
-        """Returns list of unique solvent names evaluated in this dataset."""
-        pass
-
-    @abstractmethod
-    def get_material(self, solute_id: str) -> Optional[Material]:
-        """Resolves and instantiates a dens-city Material for the given solute_id."""
-        pass
-
-    @abstractmethod
-    def populate_test_data(
-        self,
-        dest_dir: Path,
-        max_molecules: Optional[int] = None,
-    ) -> int:
-        """Extracts/writes canonical .mol2 files into target directory for simulation."""
-        pass
+def find_repo_root() -> Path:
+    """Walk up from this file to locate the repository root containing pyproject.toml."""
+    return next((p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").exists()), Path.cwd().resolve())
 
 
-class FreeSolvDataset(BenchmarkDataset):
-    """FreeSolv database: 642 small organic solutes in aqueous liquid (epsilon_r = 78.4)."""
+def resolve_external_roots(repo_root: Optional[Path] = None) -> List[Path]:
+    """Return deduplicated candidate repository roots (including main repo when in .worktrees/)."""
+    raw = [Path(repo_root).resolve()] if repo_root is not None else [Path.cwd().resolve(), find_repo_root()]
+    cands = [
+        cand
+        for base in raw
+        for cand in (base, base.parent.parent if base.parent.name == ".worktrees" else None)
+        if cand is not None
+    ]
+    return list(dict.fromkeys(cands))
 
-    def __init__(self, db_path: Optional[Path] = None, repo_root: Optional[Path] = None):
-        root = repo_root or Path.cwd()
-        default_db = root / "FreeSolv" / "database.pickle"
-        if not default_db.exists():
-            alt = root / "data" / "database.pickle"
-            if alt.exists():
-                default_db = alt
-        super().__init__(name="freesolv", db_path=db_path or default_db, repo_root=root)
-        self._cache: Optional[Dict[str, Any]] = None
-        self._entries: Optional[List[SolvationBenchmarkEntry]] = None
 
-    def _load_raw_db(self) -> Dict[str, Any]:
-        if self._cache is not None:
-            return self._cache
-        if self.db_path is None or not self.db_path.exists():
-            raise FileNotFoundError(f"FreeSolv database not found at {self.db_path}")
-        with open(self.db_path, "rb") as f:
-            self._cache = pickle.load(f)
-        return self._cache
+def resolve_freesolv_dir(repo_root: Optional[Path] = None) -> Path:
+    """Resolve the populated FreeSolv submodule directory."""
+    return _resolve_candidate(
+        repo_root,
+        (
+            "FreeSolv/database.pickle",
+            "FreeSolv/mol2files_gaff.tar.gz",
+            "external/FreeSolv/database.pickle",
+            "external/FreeSolv/mol2files_gaff.tar.gz",
+        ),
+    ).parent
 
-    def load_entries(self) -> List[SolvationBenchmarkEntry]:
-        if self._entries is not None:
-            return self._entries
 
-        raw = self._load_raw_db()
-        entries = []
-        for solute_id, data in raw.items():
-            expt = float(data.get("expt", 0.0))
-            calc = float(data.get("calc", 0.0)) if "calc" in data else None
-            dexpt = float(data.get("dcalc", data.get("dexpt", 0.0))) if "dcalc" in data or "dexpt" in data else None
-            entry = SolvationBenchmarkEntry(
-                solute_id=solute_id,
-                solute_name=data.get("iupac", solute_id),
-                solvent_name="WATER",
-                solvent_dielectric=78.4,
-                expt_dG_solv=expt,
-                expt_uncertainty=dexpt,
-                calc_dG_solv=calc,
-                smiles=data.get("smiles"),
-                formula=data.get("formula"),
-                charge=0.0,
-                properties=data,
-            )
-            entries.append(entry)
-        self._entries = entries
-        return entries
+def _resolve_candidate(repo_root: Optional[Path], rel_paths: tuple[str, ...]) -> Path:
+    cands = [r / rel for r in resolve_external_roots(repo_root) for rel in rel_paths]
+    return next((c for c in cands if c.exists()), cands[0])
 
-    def get_unique_solutes(self) -> Dict[str, Dict[str, Any]]:
-        return self._load_raw_db()
 
-    def get_unique_solvents(self) -> List[str]:
-        return ["WATER"]
+def resolve_freesolv_db(repo_root: Optional[Path] = None) -> Path:
+    """Resolve the canonical FreeSolv database.pickle path under FreeSolv (or external/FreeSolv or data/)."""
+    return _resolve_candidate(
+        repo_root,
+        (
+            "FreeSolv/database.pickle",
+            "FreeSolv/primary-data/database.pickle",
+            "external/FreeSolv/database.pickle",
+            "external/FreeSolv/primary-data/database.pickle",
+            "data/database.pickle",
+        ),
+    )
 
-    def get_material(self, solute_id: str) -> Optional[Material]:
-        # Look for .mol2 in test_data or FreeSolv mol2files_gaff
-        candidates = [
-            self.repo_root / "data" / "test_data" / f"{solute_id}.mol2",
-            self.repo_root / "FreeSolv" / "mol2files_gaff" / f"{solute_id}.mol2",
-            self.repo_root / "data" / "mol2files_gaff" / f"{solute_id}.mol2",
-        ]
-        for p in candidates:
-            if p.exists():
-                return MaterialLoader.from_mol2_file(p, identifier=solute_id)
-        return None
 
-    def populate_test_data(
-        self,
-        dest_dir: Path,
-        max_molecules: Optional[int] = None,
-    ) -> int:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        freesolv_dir = self.repo_root / "FreeSolv"
-        mol2_gaff_dir = freesolv_dir / "mol2files_gaff"
+def resolve_solvatum_sdf(repo_root: Optional[Path] = None) -> Path:
+    """Resolve the canonical solvatum.sdf path under Solvatum (or external/Solvatum or data/)."""
+    return _resolve_candidate(
+        repo_root,
+        (
+            "Solvatum/solvatum/data/solvatum.sdf",
+            "Solvatum/data/solvatum.sdf",
+            "external/Solvatum/solvatum/data/solvatum.sdf",
+            "external/Solvatum/data/solvatum.sdf",
+            "data/solvatum.sdf",
+        ),
+    )
 
-        if not (mol2_gaff_dir.exists() and any(mol2_gaff_dir.glob("*.mol2"))):
-            tar_paths = [
-                freesolv_dir / "mol2files_gaff.tar.gz",
-                self.repo_root / "data" / "mol2files_gaff.tar.gz",
-            ]
-            for tp in tar_paths:
-                if tp.exists():
-                    with tarfile.open(tp, "r:gz") as tar:
-                        if hasattr(tarfile, "data_filter"):
-                            tar.extractall(path=self.repo_root / "data", filter="data")
-                        else:
-                            tar.extractall(path=self.repo_root / "data")
-                    mol2_gaff_dir = self.repo_root / "data" / "mol2files_gaff"
-                    break
 
-        count = 0
-        if mol2_gaff_dir.exists():
-            files = sorted(list(mol2_gaff_dir.glob("*.mol2")))
-            if max_molecules is not None:
-                files = files[:max_molecules]
-            for f in files:
-                dst = dest_dir / f.name
-                if not dst.exists():
-                    shutil.copy2(f, dst)
-                count += 1
-        return count
+def extract_freesolv_mol2_archive(repo_root: Optional[Path] = None) -> Path:
+    """Idempotently extract FreeSolv mol2files_gaff.tar.gz with sentinel completion guard."""
+    roots = resolve_external_roots(repo_root)
+    data_dir = roots[0] / "data"
+    mol2_dir = data_dir / "mol2files_gaff"
+    sentinel = mol2_dir / ".extracted.ok"
+    if sentinel.exists() or (mol2_dir.exists() and len(list(mol2_dir.glob("*.mol2"))) >= 600):
+        return mol2_dir
+    freesolv_dir = resolve_freesolv_dir(repo_root)
+    if (freesolv_dir / "mol2files_gaff").exists() and len(
+        list((freesolv_dir / "mol2files_gaff").glob("*.mol2"))
+    ) >= 600:
+        return freesolv_dir / "mol2files_gaff"
+    for tp in (freesolv_dir / "mol2files_gaff.tar.gz", *(r / "data" / "mol2files_gaff.tar.gz" for r in roots)):
+        if tp.exists():
+            data_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=str(data_dir), prefix=".extract_gaff_") as tmp_dir:
+                with tarfile.open(tp, "r:gz") as tar:
+                    tar.extractall(path=tmp_dir, filter="data") if hasattr(tarfile, "data_filter") else tar.extractall(
+                        path=tmp_dir
+                    )
+                src_mol2 = Path(tmp_dir) / "mol2files_gaff"
+                mol2_dir.mkdir(parents=True, exist_ok=True)
+                for f in (src_mol2 if src_mol2.exists() else Path(tmp_dir)).glob("*.mol2"):
+                    if not (mol2_dir / f.name).exists():
+                        atomic_copy_file(f, mol2_dir / f.name)
+                atomic_write_text(sentinel, "ok\n")
+            return mol2_dir
+    return mol2_dir
+
+
+def _gaff_atom_type(atom: Any) -> str:
+    sym, hyb, arom, nbrs = atom.GetSymbol(), str(atom.GetHybridization()), atom.GetIsAromatic(), atom.GetNeighbors()
+    if sym == "C":
+        return "ca" if arom else ("c3" if hyb == "SP3" else ("c2" if hyb == "SP2" else "c1"))
+    if sym == "N":
+        return "na" if arom else ("n3" if hyb == "SP3" else "n2")
+    if sym == "O":
+        return (
+            "oa" if arom else ("oh" if any(n.GetSymbol() == "H" for n in nbrs) else ("os" if len(nbrs) >= 2 else "o"))
+        )
+    if sym == "H":
+        return (
+            "ha"
+            if nbrs and nbrs[0].GetIsAromatic()
+            else ({"O": "ho", "N": "hn", "S": "hs"}.get(nbrs[0].GetSymbol(), "hc") if nbrs else "hc")
+        )
+    return sym.lower() if sym in ("F", "Cl", "Br", "I") else (("ss" if arom else "s") if sym == "S" else sym)
 
 
 def rdkit_mol_to_tripos_mol2(mol: Any, name: str) -> str:
-    """
-    Converts an RDKit 3D molecule directly to Tripos .mol2 string with
-    physically verified Sybyl/GAFF atom types adhering to pattern_tripos_mol2_forcefield_derivation.
-    """
+    """Convert an RDKit 3D molecule to a Tripos .mol2 string with Sybyl/GAFF atom types."""
     conf = mol.GetConformer()
-    num_atoms = mol.GetNumAtoms()
-    num_bonds = mol.GetNumBonds()
-
-    lines = [
-        "@<TRIPOS>MOLECULE",
-        name,
-        f"{num_atoms:5d} {num_bonds:5d}     0     0     0",
-        "SMALL",
-        "NO_CHARGES",
-        "",
-        "",
-        "@<TRIPOS>ATOM",
+    atoms = [
+        (f"{a.GetSymbol()}{i + 1}", float(p.x), float(p.y), float(p.z), _gaff_atom_type(a), 0.0)
+        for i, a in enumerate(mol.GetAtoms())
+        for p in (conf.GetAtomPosition(i),)
     ]
-
-    for i, atom in enumerate(mol.GetAtoms()):
-        pos = conf.GetAtomPosition(i)
-        sym = atom.GetSymbol()
-        # Resolve Sybyl / GAFF atom type
-        if sym == "C":
-            atype = (
-                "ca"
-                if atom.GetIsAromatic()
-                else (
-                    "c3"
-                    if str(atom.GetHybridization()) == "SP3"
-                    else ("c2" if str(atom.GetHybridization()) == "SP2" else "c1")
-                )
-            )
-        elif sym == "N":
-            atype = "na" if atom.GetIsAromatic() else ("n3" if str(atom.GetHybridization()) == "SP3" else "n2")
-        elif sym == "O":
-            if atom.GetIsAromatic():
-                atype = "oa"
-            elif any(nbr.GetSymbol() == "H" for nbr in atom.GetNeighbors()):
-                atype = "oh"
-            elif len(atom.GetNeighbors()) >= 2:
-                atype = "os"
-            else:
-                atype = "o"
-        elif sym == "H":
-            nbrs = atom.GetNeighbors()
-            if nbrs and nbrs[0].GetIsAromatic():
-                atype = "ha"
-            elif nbrs and nbrs[0].GetSymbol() in ("O", "N", "S"):
-                atype = "ho" if nbrs[0].GetSymbol() == "O" else ("hn" if nbrs[0].GetSymbol() == "N" else "hs")
-            else:
-                atype = "hc"
-        elif sym in ("F", "Cl", "Br", "I"):
-            atype = sym.lower()
-        elif sym == "S":
-            atype = "ss" if atom.GetIsAromatic() else "s"
-        else:
-            atype = sym
-
-        lines.append(f"{i + 1:5d} {sym}{i + 1:<4} {pos.x:10.4f} {pos.y:10.4f} {pos.z:10.4f} {atype:<4} 1 <1> 0.0000")
-
-    lines.append("@<TRIPOS>BOND")
-    for i, bond in enumerate(mol.GetBonds()):
-        b_ar = bond.GetIsAromatic()
-        b_type = "ar" if b_ar else str(int(bond.GetBondTypeAsDouble()))
-        lines.append(f"{i + 1:5d} {bond.GetBeginAtomIdx() + 1:5d} {bond.GetEndAtomIdx() + 1:5d} {b_type}")
-
-    return "\n".join(lines) + "\n"
+    bonds = [
+        (
+            b.GetBeginAtomIdx() + 1,
+            b.GetEndAtomIdx() + 1,
+            "ar" if b.GetIsAromatic() else str(int(b.GetBondTypeAsDouble())),
+        )
+        for b in mol.GetBonds()
+    ]
+    return format_mol2(name, atoms, bonds, charge_type="NO_CHARGES", subst_name="<1>", include_substructure=False)
 
 
-class SolvatumDataset(BenchmarkDataset):
-    """Solv@TUM (Solvatum) database: 658 solutes across 146 non-aqueous liquid solvents (~5,952 pairs)."""
+def _ensure_3d_mol(mol: Any) -> Any:
+    from rdkit import Chem
+    from rdkit.Chem import AllChem
 
-    def __init__(self, db_path: Optional[Path] = None, repo_root: Optional[Path] = None):
-        root = repo_root or Path.cwd()
-        default_db = root / "Solvatum" / "solvatum" / "data" / "solvatum.sdf"
-        if not default_db.exists():
-            alt = root / "solvatum" / "data" / "solvatum.sdf"
-            if alt.exists():
-                default_db = alt
-        super().__init__(name="solvatum", db_path=db_path or default_db, repo_root=root)
-        self._mols: Optional[List[Any]] = None
-        self._entries: Optional[List[SolvationBenchmarkEntry]] = None
-        self._solutes_map: Optional[Dict[str, Dict[str, Any]]] = None
-        self._mol2_cache: Dict[str, str] = {}
+    mol_3d = Chem.Mol(mol)
+    if mol_3d.GetNumConformers() == 0:
+        mol_3d = Chem.AddHs(mol_3d)
+        status = AllChem.EmbedMolecule(mol_3d, randomSeed=42)
+        if status == -1:
+            status = AllChem.EmbedMolecule(mol_3d, useRandomCoords=True, randomSeed=42)
+        AllChem.Compute2DCoords(mol_3d) if status == -1 else AllChem.MMFFOptimizeMolecule(mol_3d, maxIters=100)
+    return mol_3d
 
-    def _load_sdf(self) -> List[Any]:
-        if self._mols is not None:
-            return self._mols
+
+def _mol_from_smiles(smiles: Optional[str]) -> Optional[Any]:
+    if not smiles:
+        return None
+    try:
         from rdkit import Chem
 
-        if self.db_path is None or not self.db_path.exists():
-            raise FileNotFoundError(f"Solvatum SDF database not found at {self.db_path}")
-
-        suppl = Chem.SDMolSupplier(str(self.db_path), removeHs=False)
-        self._mols = [m for m in suppl if m is not None]
-        return self._mols
-
-    @staticmethod
-    def _rdkit_mol_to_tripos_mol2(mol: Any, name: str) -> str:
-        return rdkit_mol_to_tripos_mol2(mol, name)
-
-    def load_entries(self) -> List[SolvationBenchmarkEntry]:
-        if self._entries is not None:
-            return self._entries
-
-        mols = self._load_sdf()
-        entries = []
-
-        for mol in mols:
-            solute_id = mol.GetProp("_Name") if mol.HasProp("_Name") else f"solvatum_{len(entries)}"
-            solute_name = mol.GetProp("Name") if mol.HasProp("Name") else solute_id
-            smiles = mol.GetProp("SMILES") if mol.HasProp("SMILES") else None
-            formula = mol.GetProp("Molecular Formula") if mol.HasProp("Molecular Formula") else None
-            try:
-                charge = float(mol.GetProp("Charge")) if mol.HasProp("Charge") else 0.0
-            except ValueError:
-                charge = 0.0
-
-            for prop in mol.GetPropNames():
-                m = re.match(r"^logK \((.*)\)$", prop)
-                if not m:
-                    continue
-                raw_solvent = m.group(1)
-                canon_solvent = normalize_solvent_name(raw_solvent)
-                eps_solvent = get_solvent_dielectric(canon_solvent)
-
-                try:
-                    log_k = float(mol.GetProp(prop))
-                except ValueError:
-                    continue
-
-                # Thermodynamic conversion: Delta G_solv = -ln(10) * R * T * log10(K)
-                dG_solv_expt = -RT_LN10_KCAL_MOL * log_k
-
-                entry = SolvationBenchmarkEntry(
-                    solute_id=solute_id,
-                    solute_name=solute_name,
-                    solvent_name=canon_solvent,
-                    solvent_dielectric=eps_solvent,
-                    expt_dG_solv=dG_solv_expt,
-                    expt_uncertainty=None,
-                    calc_dG_solv=None,
-                    smiles=smiles,
-                    formula=formula,
-                    charge=charge,
-                    properties={
-                        "raw_solvent": raw_solvent,
-                        "log_k": log_k,
-                        "mean_polarizability": mol.GetProp("mean polarizability")
-                        if mol.HasProp("mean polarizability")
-                        else None,
-                        "dipole_moment": mol.GetProp("dipole moment") if mol.HasProp("dipole moment") else None,
-                    },
-                )
-                entries.append(entry)
-
-        self._entries = entries
-        return entries
-
-    def get_unique_solutes(self) -> Dict[str, Dict[str, Any]]:
-        if self._solutes_map is not None:
-            return self._solutes_map
-
-        mols = self._load_sdf()
-        solutes = {}
-        for mol in mols:
-            solute_id = mol.GetProp("_Name") if mol.HasProp("_Name") else f"solvatum_{len(solutes)}"
-            solute_name = mol.GetProp("Name") if mol.HasProp("Name") else solute_id
-            solutes[solute_id] = {
-                "id": solute_id,
-                "name": solute_name,
-                "smiles": mol.GetProp("SMILES") if mol.HasProp("SMILES") else "",
-                "formula": mol.GetProp("Molecular Formula") if mol.HasProp("Molecular Formula") else "",
-                "num_atoms": mol.GetNumAtoms(),
-            }
-        self._solutes_map = solutes
-        return solutes
-
-    def get_unique_solvents(self) -> List[str]:
-        entries = self.load_entries()
-        return sorted(list(set(e.solvent_name for e in entries)))
-
-    def get_mol2_text(self, solute_id: str) -> Optional[str]:
-        if solute_id in self._mol2_cache:
-            return self._mol2_cache[solute_id]
-
-        mols = self._load_sdf()
-        target_mol = None
-        for mol in mols:
-            m_id = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
-            m_name = mol.GetProp("Name") if mol.HasProp("Name") else ""
-            if m_id == solute_id or m_name.upper() == solute_id.upper():
-                target_mol = mol
-                break
-
-        if target_mol is None:
-            return None
-
-        name = target_mol.GetProp("Name") if target_mol.HasProp("Name") else solute_id
-        mol2_txt = self._rdkit_mol_to_tripos_mol2(target_mol, name)
-        self._mol2_cache[solute_id] = mol2_txt
-        return mol2_txt
-
-    def get_material(self, solute_id: str) -> Optional[Material]:
-        mols = self._load_sdf()
-        target_mol = None
-        for mol in mols:
-            m_id = mol.GetProp("_Name") if mol.HasProp("_Name") else ""
-            m_name = mol.GetProp("Name") if mol.HasProp("Name") else ""
-            if (
-                m_id == solute_id
-                or m_name.upper() == solute_id.upper()
-                or f"solvatum_{m_id}".lower() == solute_id.lower()
-            ):
-                target_mol = mol
-                break
-
-        if target_mol is not None:
-            raw_name = target_mol.GetProp("Name") if target_mol.HasProp("Name") else solute_id
-            m_id = target_mol.GetProp("_Name") if target_mol.HasProp("_Name") else solute_id
-            clean_name = re.sub(r"[^\w\-]", "_", raw_name).strip("_").lower()
-            mat_id = f"solvatum_{m_id}_{clean_name}"
-        else:
-            mat_id = solute_id
-
-        # Check if exists as file on disk first
-        candidates = [
-            self.repo_root / "data" / "test_data" / f"{mat_id}.mol2",
-            self.repo_root / "data" / "test_data" / f"{solute_id}.mol2",
-            self.repo_root / "data" / "test_data" / "solvatum" / f"{solute_id}.mol2",
-        ]
-        for p in candidates:
-            if p.exists():
-                return MaterialLoader.from_mol2_file(p, identifier=mat_id)
-
-        mol2_txt = self.get_mol2_text(solute_id)
-        if mol2_txt:
-            return MaterialLoader.from_mol2_string(mol2_txt, identifier=mat_id)
+        return Chem.MolFromSmiles(smiles)
+    except Exception as exc:
+        logger.warning("Failed to parse SMILES %s: %s", smiles, exc)
         return None
 
-    def populate_test_data(
-        self,
-        dest_dir: Path,
-        max_molecules: Optional[int] = None,
+
+def _slug(text: str, default: str = "") -> str:
+    return re.sub(r"[^\w\-]", "_", str(text)).strip("_") or default
+
+
+class DatasetFormatAdapter(Protocol):
+    """Adapter seam encapsulating format-specific parsing, lookup, and .mol2 export."""
+
+    def bind(self, db_path: Path, repo_root: Path) -> None: ...
+    def load_entries(self) -> List[SolvationBenchmarkEntry]: ...
+    def load_solutes(self, entries: Sequence[SolvationBenchmarkEntry]) -> Dict[str, Dict[str, Any]]: ...
+    def material_identifier(self, solute_id: str) -> str: ...
+    def find_material_file(self, solute_id: str) -> Optional[Path]: ...
+    def get_rdkit_mol(self, solute_id: str) -> Optional[Any]: ...
+    def export_mol2_files(
+        self, dest_dir: Path, solutes: Dict[str, Dict[str, Any]], max_molecules: Optional[int]
+    ) -> int: ...
+
+
+class _BoundAdapter:
+    def __init__(self, db_path: Optional[Path] = None, repo_root: Optional[Path] = None) -> None:
+        self.db_path = Path(db_path) if db_path is not None else Path()
+        self.repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
+
+    def bind(self, db_path: Path, repo_root: Path) -> None:
+        self.db_path, self.repo_root = Path(db_path), Path(repo_root)
+
+    def load_solutes(self, entries: Sequence[SolvationBenchmarkEntry]) -> Dict[str, Dict[str, Any]]:
+        solutes: Dict[str, Dict[str, Any]] = {}
+        for e in entries:
+            solutes.setdefault(
+                e.solute_id,
+                {
+                    "id": e.solute_id,
+                    "name": e.solute_name,
+                    "smiles": e.smiles,
+                    "formula": e.formula,
+                    "properties": e.properties,
+                },
+            )
+        return solutes
+
+    def material_identifier(self, solute_id: str) -> str:
+        return solute_id
+
+    def get_rdkit_mol(self, solute_id: str) -> Optional[Any]:
+        return None
+
+
+class FreeSolvAdapter(_BoundAdapter):
+    """Format adapter for FreeSolv database.pickle + mol2files_gaff archive."""
+
+    def __init__(self, db_path: Optional[Path] = None, repo_root: Optional[Path] = None) -> None:
+        super().__init__(db_path, repo_root)
+        self._raw_cache: Optional[Dict[str, Any]] = None
+
+    def _load_raw(self) -> Dict[str, Any]:
+        if self._raw_cache is None:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"FreeSolv database not found at {self.db_path}")
+            with open(self.db_path, "rb") as f:
+                self._raw_cache = pickle.load(f, encoding="latin1")
+        return self._raw_cache
+
+    def load_entries(self) -> List[SolvationBenchmarkEntry]:
+        entries: List[SolvationBenchmarkEntry] = []
+        for sid, d in self._load_raw().items():
+            if "expt" not in d:
+                raise ValueError(f"FreeSolv entry '{sid}' missing required 'expt' target.")
+            entries.append(
+                SolvationBenchmarkEntry(
+                    solute_id=sid,
+                    solute_name=d.get("iupac", sid),
+                    solvent_name="WATER",
+                    solvent_dielectric=78.4,
+                    expt_dG_solv=float(d["expt"]),
+                    expt_uncertainty=_opt_float(d.get("dexpt", d.get("dcalc"))),
+                    calc_dG_solv=_opt_float(d.get("calc")),
+                    smiles=d.get("smiles"),
+                    formula=d.get("formula"),
+                    properties=d,
+                )
+            )
+        return entries
+
+    def load_solutes(self, entries: Sequence[SolvationBenchmarkEntry]) -> Dict[str, Dict[str, Any]]:
+        return self._load_raw()
+
+    def find_material_file(self, solute_id: str) -> Optional[Path]:
+        fdir = resolve_freesolv_dir(self.repo_root)
+        for r in resolve_external_roots(self.repo_root):
+            if hit := next(
+                (
+                    p
+                    for p in (
+                        r / "data" / "test_data" / f"{solute_id}.mol2",
+                        fdir / "mol2files_gaff" / f"{solute_id}.mol2",
+                        r / "data" / "mol2files_gaff" / f"{solute_id}.mol2",
+                    )
+                    if p.exists()
+                ),
+                None,
+            ):
+                return hit
+        cand = extract_freesolv_mol2_archive(self.repo_root) / f"{solute_id}.mol2"
+        return cand if cand.exists() else None
+
+    def export_mol2_files(
+        self, dest_dir: Path, solutes: Dict[str, Dict[str, Any]], max_molecules: Optional[int]
     ) -> int:
-        dest_dir.mkdir(parents=True, exist_ok=True)
-        mols = self._load_sdf()
-        if max_molecules is not None:
-            mols = mols[:max_molecules]
+        mol2_dir = extract_freesolv_mol2_archive(self.repo_root)
+        if not mol2_dir.exists():
+            return 0
+        files = sorted(mol2_dir.glob("*.mol2"))[:max_molecules]
+        for f in files:
+            if not (dst := dest_dir / f.name).exists():
+                atomic_copy_file(f, dst)
+        return len(files)
 
+
+def _sdf_prop(mol: Any, key: str, default: Optional[str] = None) -> Optional[str]:
+    return mol.GetProp(key) if mol.HasProp(key) else default
+
+
+class SolvatumAdapter(_BoundAdapter):
+    """Format adapter for Solv@TUM (Solvatum) multi-solvent SDF database."""
+
+    def __init__(self, db_path: Optional[Path] = None, repo_root: Optional[Path] = None) -> None:
+        super().__init__(db_path, repo_root)
+        self._mols: Optional[List[Any]] = None
+        self._mol_index: Optional[Dict[str, Any]] = None
+
+    def _load_sdf(self) -> List[Any]:
+        if self._mols is None:
+            from rdkit import Chem
+
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Solvatum SDF database not found at {self.db_path}")
+            self._mols = [m for m in Chem.SDMolSupplier(str(self.db_path), removeHs=False) if m is not None]
+        return self._mols
+
+    def _get_mol_index(self) -> Dict[str, Any]:
+        if self._mol_index is None:
+            idx: Dict[str, Any] = {}
+            for mol in self._load_sdf():
+                if m_id := _sdf_prop(mol, "_Name", ""):
+                    idx[m_id] = idx[f"solvatum_{m_id}".lower()] = mol
+                if m_name := _sdf_prop(mol, "Name", ""):
+                    idx[m_name.upper()] = mol
+            self._mol_index = idx
+        return self._mol_index
+
+    def _find_mol(self, solute_id: str) -> Optional[Any]:
+        idx = self._get_mol_index()
+        return idx.get(solute_id) or idx.get(solute_id.upper()) or idx.get(solute_id.lower())
+
+    def load_entries(self) -> List[SolvationBenchmarkEntry]:
+        entries: List[SolvationBenchmarkEntry] = []
+        for mol in self._load_sdf():
+            sid = _sdf_prop(mol, "_Name") or f"solvatum_{len(entries)}"
+            sname = _sdf_prop(mol, "Name") or sid
+            smiles, formula, charge = (
+                _sdf_prop(mol, "SMILES"),
+                _sdf_prop(mol, "Molecular Formula"),
+                _opt_float(_sdf_prop(mol, "Charge")),
+            )
+            for prop in mol.GetPropNames():
+                if (
+                    not (match := re.match(r"^logK \((.*)\)$", prop))
+                    or (log_k := _opt_float(mol.GetProp(prop))) is None
+                ):
+                    continue
+                raw_solv = match.group(1)
+                canon = normalize_solvent_name(raw_solv)
+                try:
+                    eps = get_solvent_dielectric(canon)
+                except KeyError:
+                    eps = get_solvent_properties(canon).dielectric_constant
+                entries.append(
+                    SolvationBenchmarkEntry(
+                        solute_id=sid,
+                        solute_name=sname,
+                        solvent_name=canon,
+                        solvent_dielectric=eps,
+                        expt_dG_solv=-RT_LN10_KCAL_MOL * log_k,
+                        smiles=smiles,
+                        formula=formula,
+                        charge=charge if charge is not None else 0.0,
+                        properties={
+                            "raw_solvent": raw_solv,
+                            "log_k": log_k,
+                            "mean_polarizability": _sdf_prop(mol, "mean polarizability"),
+                            "dipole_moment": _sdf_prop(mol, "dipole moment"),
+                        },
+                    )
+                )
+        return entries
+
+    def load_solutes(self, entries: Sequence[SolvationBenchmarkEntry]) -> Dict[str, Dict[str, Any]]:
+        return {
+            (sid := _sdf_prop(m, "_Name") or f"solvatum_{i}"): {
+                "id": sid,
+                "name": _sdf_prop(m, "Name") or sid,
+                "smiles": _sdf_prop(m, "SMILES", ""),
+                "formula": _sdf_prop(m, "Molecular Formula", ""),
+                "num_atoms": m.GetNumAtoms(),
+            }
+            for i, m in enumerate(self._load_sdf())
+        }
+
+    def material_identifier(self, solute_id: str) -> str:
+        if (mol := self._find_mol(solute_id)) is None:
+            return solute_id
+        raw_name = _sdf_prop(mol, "Name") or solute_id
+        return f"solvatum_{_sdf_prop(mol, '_Name') or solute_id}_{_slug(raw_name).lower()}"
+
+    def find_material_file(self, solute_id: str) -> Optional[Path]:
+        mat_id = self.material_identifier(solute_id)
+        td = self.repo_root / "data" / "test_data"
+        return next(
+            (
+                p
+                for p in (td / f"{mat_id}.mol2", td / f"{solute_id}.mol2", td / "solvatum" / f"{solute_id}.mol2")
+                if p.exists()
+            ),
+            None,
+        )
+
+    def get_rdkit_mol(self, solute_id: str) -> Optional[Any]:
+        return self._find_mol(solute_id)
+
+    def export_mol2_files(
+        self, dest_dir: Path, solutes: Dict[str, Dict[str, Any]], max_molecules: Optional[int]
+    ) -> int:
+        mols = self._load_sdf()[:max_molecules]
+        for idx, mol in enumerate(mols):
+            sid, name = (
+                (_sdf_prop(mol, "_Name") or f"solvatum_{idx}"),
+                (_sdf_prop(mol, "Name") or _sdf_prop(mol, "_Name") or f"solvatum_{idx}"),
+            )
+            if not (out_path := dest_dir / f"solvatum_{sid}_{_slug(name).lower()}.mol2").exists():
+                atomic_write_text(out_path, rdkit_mol_to_tripos_mol2(mol, name))
+        return len(mols)
+
+
+def _match_alias(keys: Dict[str, Any], aliases: Sequence[str]) -> Optional[Any]:
+    lower_map = {str(k).lower().strip(): v for k, v in keys.items() if k is not None}
+    return next((v for a in aliases if (v := lower_map.get(a.lower())) is not None and str(v).strip() != ""), None)
+
+
+def _opt_float(val: Any) -> Optional[float]:
+    try:
+        return float(val) if val is not None else None
+    except (ValueError, TypeError):
+        return None
+
+
+class GenericFileAdapter(_BoundAdapter):
+    """Format adapter for arbitrary .sdf, .csv, .tsv, .jsonl, and .json chemical datasets."""
+
+    def __init__(
+        self, default_solvent: str = "WATER", db_path: Optional[Path] = None, repo_root: Optional[Path] = None
+    ) -> None:
+        super().__init__(db_path, repo_root)
+        self.default_solvent = default_solvent
+        self._mols_by_id: Dict[str, Any] = {}
+        self._sdf_loaded = False
+
+    def _record_to_entry(
+        self,
+        rec: Dict[str, Any],
+        idx: int,
+        default_prefix: str,
+        *,
+        smiles_fallback: Optional[str] = None,
+        formula: Optional[str] = None,
+        charge_fallback: float = 0.0,
+    ) -> SolvationBenchmarkEntry:
+        sid = (
+            str(v).strip()
+            if (v := _match_alias(rec, _FIELD_ALIASES["solute_id"])) is not None
+            else f"{default_prefix}_{idx + 1}"
+        )
+        sname_v, smi_v, solv_v = (
+            _match_alias(rec, _FIELD_ALIASES["solute_name"]),
+            _match_alias(rec, _FIELD_ALIASES["smiles"]),
+            _match_alias(rec, _FIELD_ALIASES["solvent"]),
+        )
+        solv = normalize_solvent_name(str(solv_v) if solv_v is not None else self.default_solvent)
+        diel, expt_raw = (
+            _opt_float(_match_alias(rec, _FIELD_ALIASES["dielectric"])),
+            _match_alias(rec, _FIELD_ALIASES["expt_dg"]),
+        )
+        if expt_raw is not None and (expt_dG := _opt_float(expt_raw)) is None:
+            raise ValueError(f"Non-numeric expt_dG value {expt_raw!r} for solute '{sid}'.")
+        charge = _opt_float(_match_alias(rec, _FIELD_ALIASES["charge"]))
+        return SolvationBenchmarkEntry(
+            solute_id=sid,
+            solute_name=str(sname_v).strip() if sname_v is not None else sid,
+            solvent_name=solv,
+            solvent_dielectric=diel if diel is not None else get_solvent_dielectric(solv),
+            expt_dG_solv=expt_dG if expt_raw is not None else 0.0,
+            expt_uncertainty=_opt_float(_match_alias(rec, _FIELD_ALIASES["uncertainty"])),
+            calc_dG_solv=_opt_float(_match_alias(rec, _FIELD_ALIASES["calc_dg"])),
+            smiles=str(smi_v).strip() if smi_v else smiles_fallback,
+            formula=formula,
+            charge=charge if charge is not None else charge_fallback,
+            properties={str(k): v for k, v in rec.items() if k is not None},
+        )
+
+    def _load_sdf(self) -> List[SolvationBenchmarkEntry]:
+        from rdkit import Chem
+        from rdkit.Chem.rdMolDescriptors import CalcMolFormula
+
+        entries: List[SolvationBenchmarkEntry] = []
+        for idx, mol in enumerate(Chem.SDMolSupplier(str(self.db_path), removeHs=False)):
+            if mol is None:
+                continue
+            props = {k: mol.GetProp(k) for k in mol.GetPropNames()}
+            if mol.HasProp("_Name"):
+                props["_name"] = mol.GetProp("_Name")
+            smi = formula = None
+            try:
+                smi, formula = Chem.MolToSmiles(Chem.RemoveHs(mol)), CalcMolFormula(mol)
+            except Exception as exc:
+                logger.debug("RDKit metadata extraction failed on SDF record %d: %s", idx, exc)
+            entry = self._record_to_entry(
+                props,
+                idx,
+                "mol",
+                smiles_fallback=smi,
+                formula=formula,
+                charge_fallback=float(Chem.GetFormalCharge(mol)),
+            )
+            entries.append(entry)
+            self._mols_by_id[entry.solute_id] = mol
+        self._sdf_loaded = True
+        return entries
+
+    def _load_delimited(self, delimiter: Optional[str] = None) -> List[SolvationBenchmarkEntry]:
+        with open(self.db_path, "r", encoding="utf-8", errors="replace") as f:
+            if delimiter is None:
+                sample = f.read(4096)
+                f.seek(0)
+                try:
+                    delimiter = (
+                        "\t"
+                        if ("\t" in sample and "," not in sample)
+                        else ("," if "," in sample else csv.Sniffer().sniff(sample).delimiter)
+                    )
+                except csv.Error:
+                    delimiter = ","
+            return [
+                self._record_to_entry(dict(r), i, "row")
+                for i, r in enumerate(csv.DictReader(f, delimiter=delimiter))
+                if r and any(v is not None and str(v).strip() for v in r.values())
+            ]
+
+    def _load_json(self) -> List[SolvationBenchmarkEntry]:
+        content = self.db_path.read_text(encoding="utf-8", errors="replace").strip()
+        raw = (
+            json.loads(content)
+            if content.startswith("[")
+            else [json.loads(ln) for ln in content.splitlines() if ln.strip()]
+        )
+        return [self._record_to_entry(rec, i, "item") for i, rec in enumerate(raw) if isinstance(rec, dict)]
+
+    def load_entries(self) -> List[SolvationBenchmarkEntry]:
+        if not self.db_path.exists():
+            raise FileNotFoundError(f"Dataset file not found: {self.db_path}")
+        s = self.db_path.suffix.lower()
+        if s in (".sdf", ".sd", ".csv", ".tsv", ".tab", ".txt", ".jsonl", ".json"):
+            return (
+                self._load_sdf()
+                if s in (".sdf", ".sd")
+                else (self._load_json() if s in (".json", ".jsonl") else self._load_delimited())
+            )
+        first = self.db_path.read_text(encoding="utf-8", errors="replace").split("\n", 1)[0].strip()
+        return (
+            self._load_json() if first.startswith(("{", "[")) else self._load_delimited("\t" if "\t" in first else ",")
+        )
+
+    def find_material_file(self, solute_id: str) -> Optional[Path]:
+        return next(
+            (
+                p
+                for p in (
+                    self.repo_root / "data" / "test_data" / f"{solute_id}.mol2",
+                    self.db_path.parent / f"{solute_id}.mol2",
+                    self.db_path.parent / "mol2" / f"{solute_id}.mol2",
+                    self.db_path.parent / "mol2files" / f"{solute_id}.mol2",
+                )
+                if p.exists()
+            ),
+            None,
+        )
+
+    def get_rdkit_mol(self, solute_id: str) -> Optional[Any]:
+        if not self._sdf_loaded and self.db_path.suffix.lower() in (".sdf", ".sd") and self.db_path.exists():
+            self._load_sdf()
+        return self._mols_by_id.get(solute_id)
+
+    def export_mol2_files(
+        self, dest_dir: Path, solutes: Dict[str, Dict[str, Any]], max_molecules: Optional[int]
+    ) -> int:
         count = 0
-        for mol in mols:
-            solute_id = mol.GetProp("_Name") if mol.HasProp("_Name") else f"solvatum_{count}"
-            name = mol.GetProp("Name") if mol.HasProp("Name") else solute_id
-            clean_name = re.sub(r"[^\w\-]", "_", name).strip("_").lower()
-            out_filename = f"solvatum_{solute_id}_{clean_name}.mol2"
-            out_path = dest_dir / out_filename
-
-            if not out_path.exists():
-                mol2_txt = self._rdkit_mol_to_tripos_mol2(mol, name)
-                out_path.write_text(mol2_txt, encoding="utf-8")
-            count += 1
+        for sid in list(solutes.keys())[:max_molecules]:
+            out_path = dest_dir / f"{_slug(sid, 'mol')}.mol2"
+            if out_path.exists():
+                count += 1
+                continue
+            if (mol := self.get_rdkit_mol(sid)) is None and (
+                mol := _mol_from_smiles(solutes[sid].get("smiles"))
+            ) is not None:
+                self._mols_by_id[sid] = mol
+            if mol is not None:
+                try:
+                    atomic_write_text(out_path, rdkit_mol_to_tripos_mol2(_ensure_3d_mol(mol), solutes[sid]["name"]))
+                    count += 1
+                except Exception as exc:
+                    logger.warning("Failed to generate .mol2 for %s: %s", sid, exc)
         return count
+
+
+class SolvationDataset:
+    """Deep unified solvation dataset loader delegating format specifics to a DatasetFormatAdapter."""
+
+    def __init__(
+        self, name: str, db_path: Path, adapter: DatasetFormatAdapter, repo_root: Optional[Path] = None
+    ) -> None:
+        self.name, self.db_path, self.adapter, self.repo_root = (
+            name.lower(),
+            Path(db_path),
+            adapter,
+            repo_root or Path.cwd(),
+        )
+        self.adapter.bind(self.db_path, self.repo_root)
+        self._entries: Optional[List[SolvationBenchmarkEntry]] = None
+        self._solutes: Optional[Dict[str, Dict[str, Any]]] = None
+
+    def load_entries(self) -> List[SolvationBenchmarkEntry]:
+        if self._entries is None:
+            self._entries = self.adapter.load_entries()
+        return self._entries
+
+    def get_unique_solutes(self) -> Dict[str, Dict[str, Any]]:
+        if self._solutes is None:
+            self._solutes = self.adapter.load_solutes(self.load_entries())
+        return self._solutes
+
+    def get_unique_solvents(self) -> List[str]:
+        return sorted({e.solvent_name for e in self.load_entries()})
+
+    def find_material_file(self, solute_id: str) -> Optional[Path]:
+        return self.adapter.find_material_file(solute_id)
+
+    def get_material(self, solute_id: str) -> Optional[Material]:
+        mat_id = self.adapter.material_identifier(solute_id)
+        if (file_path := self.adapter.find_material_file(solute_id)) is not None:
+            return MaterialLoader.from_mol2_file(file_path, identifier=mat_id)
+        if (mol := self.adapter.get_rdkit_mol(solute_id)) is not None:
+            if mol.GetNumConformers() > 0:
+                return MaterialLoader.from_mol2_string(
+                    rdkit_mol_to_tripos_mol2(mol, mol.GetProp("Name") if mol.HasProp("Name") else solute_id),
+                    identifier=mat_id,
+                )
+            return MaterialLoader.from_rdkit_mol(mol, identifier=mat_id)
+        matched = next((e for e in self.load_entries() if e.solute_id == solute_id and e.smiles), None)
+        return (
+            MaterialLoader.from_rdkit_mol(m, identifier=mat_id)
+            if matched and (m := _mol_from_smiles(matched.smiles)) is not None
+            else None
+        )
+
+    def populate_test_data(self, dest_dir: Path, max_molecules: Optional[int] = None) -> int:
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        return self.adapter.export_mol2_files(dest_dir, self.get_unique_solutes(), max_molecules)
 
 
 def get_benchmark_dataset(
     dataset_name: str,
     db_path: Optional[Path | str] = None,
     repo_root: Optional[Path] = None,
-) -> BenchmarkDataset:
-    """Factory function returning instantiated BenchmarkDataset."""
+    default_solvent: str = "WATER",
+) -> SolvationDataset:
+    """Factory returning a unified SolvationDataset configured with the appropriate format adapter."""
     root = repo_root or Path.cwd()
     d_path = Path(db_path) if db_path else None
     name_clean = dataset_name.lower().strip()
-
     if name_clean in ("solvatum", "solv@tum", "multi_solvent"):
-        return SolvatumDataset(db_path=d_path, repo_root=root)
-    elif name_clean in ("freesolv", "aqueous", "default"):
-        return FreeSolvDataset(db_path=d_path, repo_root=root)
-
-    # Check if dataset_name is a path to a file, or db_path is given
-    target_path = d_path or Path(dataset_name)
-    if not target_path.is_absolute():
-        if (root / target_path).exists():
-            target_path = root / target_path
-        elif Path(dataset_name).exists():
-            target_path = Path(dataset_name).resolve()
-
-    if target_path.exists():
-        from dens_city.utils.generic_dataset import GenericSolvationDataset
-
-        return GenericSolvationDataset(file_path=target_path, repo_root=root)
-
+        return SolvationDataset("solvatum", d_path or resolve_solvatum_sdf(repo_root), SolvatumAdapter(), root)
+    if name_clean in ("freesolv", "aqueous", "default"):
+        return SolvationDataset("freesolv", d_path or resolve_freesolv_db(repo_root), FreeSolvAdapter(), root)
+    target = d_path or Path(dataset_name)
+    if not target.is_absolute():
+        target = (
+            (root / target)
+            if (root / target).exists()
+            else (Path(dataset_name).resolve() if Path(dataset_name).exists() else target)
+        )
+    if target.exists():
+        resolved = target.resolve()
+        return SolvationDataset(resolved.stem, resolved, GenericFileAdapter(default_solvent=default_solvent), root)
     raise ValueError(
-        f"Unknown benchmark dataset: '{dataset_name}'. Must be 'freesolv', 'solvatum', or a path to a valid .sdf, .csv, .tsv, or .jsonl file."
+        f"Unknown benchmark dataset: '{dataset_name}'. Must be 'freesolv', 'solvatum', or a path to a valid .sdf, .csv, .tsv, .json, or .jsonl file."
     )

@@ -68,7 +68,7 @@ export HCQDEV_WAIT_TIMEOUT_MS="${HCQDEV_WAIT_TIMEOUT_MS:-300000}"
 export BEAM="${BEAM:-2}"
 
 set +e
-$PYTHON_BIN -m dens_city.utils.ratchet_gate "${GATE_ARGS[@]}"
+$PYTHON_BIN -m dens_city.benchmarks.ratchet_gate "${GATE_ARGS[@]}"
 EXIT_CODE=$?
 set -e
 

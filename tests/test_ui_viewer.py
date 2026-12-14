@@ -17,7 +17,8 @@ from dens_city.ui.viewer import (
     get_atom_radius,
     get_vdw_radius,
 )
-from dens_city.utils.materials import AtomSite, Material, MaterialLoader
+from dens_city.utils.materials import AtomSite, Material
+from dens_city.utils.mol2 import MaterialLoader
 
 
 def test_atom_element_parsing():
@@ -148,9 +149,9 @@ def test_sodium_dodecyl_sulfate_bounds():
     try:
         assert viewer.distance >= 25.0, f"Camera distance {viewer.distance} must scale for ~20 Å SDS span"
 
-        # Sulfate head group has 3 S=O double bonds
+        # Sulfate head group has 2 S=O double bonds (hexavalent R-O-SO2-O-)
         so_double_bonds = [b for b in sds.bonds if str(b[2]).strip() == "2"]
-        assert len(so_double_bonds) == 3, f"Expected 3 S=O double bonds, got {len(so_double_bonds)}"
+        assert len(so_double_bonds) == 2, f"Expected 2 S=O double bonds, got {len(so_double_bonds)}"
     finally:
         viewer.worker.close()
 

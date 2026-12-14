@@ -26,16 +26,16 @@ def layer_init(layer: nn.Linear, std: float = 1.414, bias_const: float = 0.0) ->
 class MolecularPortEncoder(nn.Module):
     """
     Entity-centric geometric encoder for the cdft_swarm environment.
-    Processes global graph/thermodynamic metrics (24 floats) and 16 3D port entities (64 floats).
+    Processes global graph/thermodynamic metrics (24 floats) and 3D port entities.
     """
 
-    def __init__(self, obs_size: int = 88, hidden_size: int = 256):
+    def __init__(self, obs_size: int = 152, hidden_size: int = 256):
         super().__init__()
         self.obs_size = obs_size
         self.hidden_size = hidden_size
-        self.num_ports = 16
         self.port_dim = 4  # (nx, ny, nz, state_empty)
         self.global_dim = 24  # 16 graph features + 8 target bounds
+        self.num_ports = (obs_size - self.global_dim) // self.port_dim
 
         # Factorized Port entity projection: W_g * global + W_p * port + b
         self.global_port_proj = layer_init(nn.Linear(self.global_dim, 128))
@@ -63,16 +63,16 @@ class MolecularPortEncoder(nn.Module):
 
     def forward(self, obs: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
-        Forward pass for observations of shape (..., 88).
+        Forward pass for observations of shape (..., obs_size).
         Returns:
             latent: (..., hidden_size)
-            port_embs: (..., 16, hidden_size)
+            port_embs: (..., num_ports, hidden_size)
         """
         orig_shape = obs.shape[:-1]
         flat_obs = obs.reshape(-1, self.obs_size).float()
         batch_size = flat_obs.shape[0]
 
-        # 1. Split observation into Global Context (24) and Ports (16 x 4 = 64)
+        # 1. Split observation into Global Context (24) and Ports (num_ports x 4)
         global_feats = flat_obs[:, : self.global_dim]
         ports_raw = flat_obs[:, self.global_dim : self.global_dim + self.num_ports * self.port_dim]
         ports = ports_raw.reshape(batch_size, self.num_ports, self.port_dim)
@@ -80,7 +80,7 @@ class MolecularPortEncoder(nn.Module):
         # 2. Factorized Port Entity Embeddings (0 Cat allocations, 16x fewer global ops)
         g_proj = self.global_port_proj(global_feats).unsqueeze(1)
         p_proj = self.port_proj(ports)
-        port_embs = self.port_mlp_out(g_proj + p_proj)  # (B, 16, H)
+        port_embs = self.port_mlp_out(g_proj + p_proj)  # (B, num_ports, H)
 
         # 3. Masked Geometric Pooling over active open ports
         empty_mask = ports[:, :, 3:4]  # 1.0 if empty, 0.0 if filled/inactive
@@ -107,14 +107,15 @@ class MolecularPortEncoder(nn.Module):
 
 class MolecularActionDecoder(nn.Module):
     """
-    Dual-head MultiDiscrete decoder for Port selection (16) and Fragment choice (13).
+    Dual-head MultiDiscrete decoder for Port selection (num_ports) and Fragment choice (num_frags).
     Applies -1e4 action mask to prevent proposing physically invalid actions (safe for FP16/BF16).
     """
 
-    def __init__(self, hidden_size: int = 256):
+    def __init__(self, hidden_size: int = 256, num_ports: int = 16, num_frags: int = 13):
         super().__init__()
-        self.num_ports = 16
-        self.num_frags = 13  # 12 building blocks + 1 finalize
+        self.hidden_size = hidden_size
+        self.num_ports = num_ports
+        self.num_frags = num_frags
 
         self.port_head = layer_init(nn.Linear(hidden_size, self.num_ports), std=0.01)
         self.frag_head = layer_init(nn.Linear(hidden_size, self.num_frags), std=0.01)
@@ -127,9 +128,9 @@ class MolecularActionDecoder(nn.Module):
         Computes masked logits and state value.
         Args:
             hidden: (..., hidden_size)
-            action_mask: Optional (..., 29) boolean/float tensor (16 ports + 13 frags)
+            action_mask: Optional (..., total_mask_size) boolean/float tensor (ports + frags)
         Returns:
-            (port_logits, frag_logits): ((..., 16), (..., 13))
+            (port_logits, frag_logits): ((..., num_ports), (..., num_frags))
             values: (..., 1)
         """
         port_logits = self.port_head(hidden)
@@ -259,21 +260,31 @@ class MolecularSwarmPolicy(nn.Module):
 
     def __init__(
         self,
-        obs_size: int = 88,
+        obs_size: int = 152,
         hidden_size: int = 256,
         recurrent: bool = False,
+        num_ports: Optional[int] = None,
+        num_frags: Optional[int] = None,
     ):
         super().__init__()
         self.obs_size = obs_size
         self.hidden_size = hidden_size
         self.recurrent = recurrent
 
+        if num_ports is None:
+            num_ports = 32 if obs_size == 152 else (obs_size - 24) // 4
+        if num_frags is None:
+            num_frags = 33 if obs_size == 152 else 13
+
+        self.num_ports = num_ports
+        self.num_frags = num_frags
+
         self.encoder = MolecularPortEncoder(obs_size=obs_size, hidden_size=hidden_size)
         if recurrent:
             self.network = MinGRUBackbone(hidden_size=hidden_size, num_layers=1)
         else:
             self.network = MLPBackbone(hidden_size=hidden_size, num_layers=2)
-        self.decoder = MolecularActionDecoder(hidden_size=hidden_size)
+        self.decoder = MolecularActionDecoder(hidden_size=hidden_size, num_ports=num_ports, num_frags=num_frags)
 
     def initial_state(self, batch_size: int, device: torch.device = torch.device("cpu")) -> Any:
         return self.network.initial_state(batch_size, device)
@@ -298,13 +309,21 @@ class MolecularSwarmPolicy(nn.Module):
         action_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[Tuple[torch.Tensor, torch.Tensor], torch.Tensor]:
         """Training forward pass."""
-        B, TT = obs.shape[:2]
-        flat_obs = obs.reshape(B * TT, -1)
-        flat_mask = action_mask.reshape(B * TT, -1) if action_mask is not None else None
+        if obs.dim() == 2:
+            B = obs.shape[0]
+            TT = 1
+            flat_obs = obs
+            flat_mask = action_mask
+        else:
+            B, TT = obs.shape[:2]
+            flat_obs = obs.reshape(B * TT, -1)
+            flat_mask = action_mask.reshape(B * TT, -1) if action_mask is not None else None
 
         h, _ = self.encoder(flat_obs)
         h = self.network.forward_train(h.reshape(B, TT, -1)).reshape(B * TT, -1)
         logits, values = self.decoder(h, action_mask=flat_mask)
+        if obs.dim() == 2:
+            return logits, values
         return logits, values.reshape(B, TT, 1)
 
     def get_action_and_value(

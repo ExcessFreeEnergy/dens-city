@@ -14,7 +14,7 @@ from dens_city.ui.worker import (
     compute_radius_of_gyration,
     count_steric_clashes,
 )
-from dens_city.utils.materials import MaterialLoader
+from dens_city.utils.mol2 import MaterialLoader
 
 
 def test_geometric_metrics_calculation():

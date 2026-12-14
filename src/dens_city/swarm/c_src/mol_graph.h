@@ -8,14 +8,29 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#define MAX_ATOMS 64
-#define MAX_BONDS 128
-#define MAX_PORTS 16
-#define MAX_FRAGMENTS 16
+#define MAX_ATOMS 128
+#define MAX_BONDS 256
+#define MAX_PORTS 32
+#define MAX_FRAGMENT_SLOTS 32
+#define MAX_FRAGMENTS MAX_FRAGMENT_SLOTS
 
 #define PORT_STATE_EMPTY 0
 #define PORT_STATE_OCCUPIED 1
 #define PORT_STATE_BLOCKED 2
+
+// 16-Bit Typed Reactive Ports
+#define PORT_NONE           0x0000
+#define PORT_SILANOL        0x0001
+#define PORT_ALKOXYSILANE   0x0002
+#define PORT_ISOCYANATE     0x0004
+#define PORT_AMINE          0x0008
+#define PORT_ANHYDRIDE      0x0010
+#define PORT_CARBOXYL       0x0020
+#define PORT_HYDROXYL       0x0040
+#define PORT_EPOXIDE        0x0080
+#define PORT_THIOL          0x0100
+#define PORT_VINYL          0x0200
+#define PORT_GENERIC        0x8000
 
 // -------------------------------------------------------------
 // 3D Vector & Matrix Algebra for SE(3) Rigid-Body Assembly
@@ -162,6 +177,7 @@ typedef struct {
     Vec3 normal;          // Outward pointing unit vector
     int state;            // PORT_STATE_EMPTY, OCCUPIED, BLOCKED
     int parent_port_id;
+    uint16_t port_type;   // 16-bit typed reactive port bitmask
 } AttachmentPort;
 
 typedef struct {
@@ -171,7 +187,9 @@ typedef struct {
     int num_atoms;
     int num_bonds;
     int num_ports;
+    int num_rings;
     int num_attached_fragments;
+    int attached_frag_indices[MAX_FRAGMENTS];
     float molecular_weight;
     Vec3 center_of_mass;
     float bounding_radius;
@@ -288,18 +306,42 @@ static inline uint64_t compute_wl_graph_hash(const MolecularGraph* graph) {
 
 // Fragment definition template for library
 typedef struct {
-    const char* id;
-    const char* name;
+    char id[32];
+    char name[48];
     int num_atoms;
     int num_bonds;
     int num_ports;
     bool is_scaffold;
     bool is_cap;
     bool is_linker;
-    AtomSite atoms[16];
-    Bond bonds[16];
-    AttachmentPort ports[4];
+    int root_atom_idx;         // Atom index for incoming attachment (default 0)
+    uint16_t root_port_type;   // Port type of incoming attachment
+    Vec3 root_normal;          // Attachment vector direction
+    float cost_usd_per_kg;     // Material cost ($/kg)
+    int safety_tier;           // 0=GREEN, 1=YELLOW, 2=RED
+    AtomSite atoms[96];
+    Bond bonds[128];
+    AttachmentPort ports[12];
 } FragmentTemplate;
+
+typedef struct {
+    FragmentTemplate fragments[MAX_FRAGMENT_SLOTS];
+    int num_fragments;
+    int scaffold_indices[MAX_FRAGMENT_SLOTS];
+    int num_scaffolds;
+} FragmentLibrary;
+
+static inline void set_ft_info(FragmentTemplate* ft, const char* id, const char* name) {
+    if (!ft) return;
+    if (id) {
+        strncpy(ft->id, id, sizeof(ft->id) - 1);
+        ft->id[sizeof(ft->id) - 1] = '\0';
+    }
+    if (name) {
+        strncpy(ft->name, name, sizeof(ft->name) - 1);
+        ft->name[sizeof(ft->name) - 1] = '\0';
+    }
+}
 
 // -------------------------------------------------------------
 // Canonical 3D Local Fragment Library
@@ -307,12 +349,12 @@ typedef struct {
 static inline FragmentTemplate get_fragment_template(int frag_idx) {
     FragmentTemplate ft;
     memset(&ft, 0, sizeof(FragmentTemplate));
+    ft.root_port_type = PORT_GENERIC;
 
     switch (frag_idx) {
         // --- 0: Benzene Core (Scaffold, 1,4-para attachment) ---
         case 0: {
-            ft.id = "benzene_scaffold";
-            ft.name = "Benzene 1,4-Core";
+            set_ft_info(&ft, "benzene_scaffold", "Benzene 1,4-Core");
             ft.is_scaffold = true;
             ft.num_atoms = 6;
             ft.num_bonds = 6;
@@ -336,15 +378,14 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
                 ft.bonds[i].bond_order = 4;
                 ft.bonds[i].is_rotatable = false;
             }
-            ft.ports[0] = (AttachmentPort){.origin_atom = 0, .pos = ft.atoms[0].pos, .normal = vec3_create(1.0f, 0.0f, 0.0f), .state = PORT_STATE_EMPTY};
-            ft.ports[1] = (AttachmentPort){.origin_atom = 3, .pos = ft.atoms[3].pos, .normal = vec3_create(-1.0f, 0.0f, 0.0f), .state = PORT_STATE_EMPTY};
+            ft.ports[0] = (AttachmentPort){.origin_atom = 0, .pos = ft.atoms[0].pos, .normal = vec3_create(1.0f, 0.0f, 0.0f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
+            ft.ports[1] = (AttachmentPort){.origin_atom = 3, .pos = ft.atoms[3].pos, .normal = vec3_create(-1.0f, 0.0f, 0.0f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
             break;
         }
 
         // --- 1: Triphenylamine Core (Scaffold, 3 attachments) ---
         case 1: {
-            ft.id = "triphenylamine_core";
-            ft.name = "Triphenylamine 3-Arm Core";
+            set_ft_info(&ft, "triphenylamine_core", "Triphenylamine 3-Arm Core");
             ft.is_scaffold = true;
             ft.num_atoms = 7;
             ft.num_bonds = 6;
@@ -382,15 +423,14 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
                 ft.bonds[2 * k] = (Bond){.atom_u = 0, .atom_v = idx1, .bond_order = 1, .is_rotatable = true};
                 ft.bonds[2 * k + 1] = (Bond){.atom_u = idx1, .atom_v = idx2, .bond_order = 1, .is_rotatable = false};
 
-                ft.ports[k] = (AttachmentPort){.origin_atom = idx2, .pos = ft.atoms[idx2].pos, .normal = dir, .state = PORT_STATE_EMPTY};
+                ft.ports[k] = (AttachmentPort){.origin_atom = idx2, .pos = ft.atoms[idx2].pos, .normal = dir, .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
             }
             break;
         }
 
         // --- 2: Adamantane Rigid Scaffold (2 attachments) ---
         case 2: {
-            ft.id = "adamantane_core";
-            ft.name = "1,3-Adamantane Core";
+            set_ft_info(&ft, "adamantane_core", "1,3-Adamantane Core");
             ft.is_scaffold = true;
             ft.num_atoms = 10;
             ft.num_bonds = 12;
@@ -427,15 +467,14 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
             for (int b = 0; b < 12; b++) {
                 ft.bonds[b] = (Bond){.atom_u = bond_pairs[b][0], .atom_v = bond_pairs[b][1], .bond_order = 1, .is_rotatable = false};
             }
-            ft.ports[0] = (AttachmentPort){.origin_atom = 0, .pos = ft.atoms[0].pos, .normal = vec3_create(0.577f, 0.577f, 0.577f), .state = PORT_STATE_EMPTY};
-            ft.ports[1] = (AttachmentPort){.origin_atom = 1, .pos = ft.atoms[1].pos, .normal = vec3_create(0.577f, -0.577f, -0.577f), .state = PORT_STATE_EMPTY};
+            ft.ports[0] = (AttachmentPort){.origin_atom = 0, .pos = ft.atoms[0].pos, .normal = vec3_create(0.577f, 0.577f, 0.577f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
+            ft.ports[1] = (AttachmentPort){.origin_atom = 1, .pos = ft.atoms[1].pos, .normal = vec3_create(0.577f, -0.577f, -0.577f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
             break;
         }
 
         // --- 3: Para-Phenylene Linker (Rigid aromatic I-beam) ---
         case 3: {
-            ft.id = "para_phenylene";
-            ft.name = "Para-Phenylene Linker";
+            set_ft_info(&ft, "para_phenylene", "Para-Phenylene Linker");
             ft.is_linker = true;
             ft.num_atoms = 6;
             ft.num_bonds = 6;
@@ -457,14 +496,13 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
                 ft.bonds[i].bond_order = 4;
                 ft.bonds[i].is_rotatable = false;
             }
-            ft.ports[0] = (AttachmentPort){.origin_atom = 3, .pos = ft.atoms[3].pos, .normal = vec3_create(-1.0f, 0.0f, 0.0f), .state = PORT_STATE_EMPTY};
+            ft.ports[0] = (AttachmentPort){.origin_atom = 3, .pos = ft.atoms[3].pos, .normal = vec3_create(-1.0f, 0.0f, 0.0f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
             break;
         }
 
         // --- 4: Ethylene / Aliphatic Chain Linker (Flexible, Springy, Rotatable) ---
         case 4: {
-            ft.id = "ethylene_linker";
-            ft.name = "Ethylene Di-Carbon Linker";
+            set_ft_info(&ft, "ethylene_linker", "Ethylene Di-Carbon Linker");
             ft.is_linker = true;
             ft.num_atoms = 2;
             ft.num_bonds = 1;
@@ -483,14 +521,13 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
             ft.atoms[1].epsilon_k = 33.2f;
 
             ft.bonds[0] = (Bond){.atom_u = 0, .atom_v = 1, .bond_order = 1, .is_rotatable = true};
-            ft.ports[0] = (AttachmentPort){.origin_atom = 1, .pos = ft.atoms[1].pos, .normal = vec3_create(0.9f, 0.43f, 0.0f), .state = PORT_STATE_EMPTY};
+            ft.ports[0] = (AttachmentPort){.origin_atom = 1, .pos = ft.atoms[1].pos, .normal = vec3_create(0.9f, 0.43f, 0.0f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
             break;
         }
 
         // --- 5: Thiophene Bridge Linker (Conjugated Heterocycle) ---
         case 5: {
-            ft.id = "thiophene_bridge";
-            ft.name = "Thiophene Bridge Linker";
+            set_ft_info(&ft, "thiophene_bridge", "Thiophene Bridge Linker");
             ft.is_linker = true;
             ft.num_atoms = 5;
             ft.num_bonds = 5;
@@ -513,14 +550,13 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
             for (int i = 0; i < 5; i++) {
                 ft.bonds[i] = (Bond){.atom_u = i, .atom_v = (i + 1) % 5, .bond_order = 4, .is_rotatable = false};
             }
-            ft.ports[0] = (AttachmentPort){.origin_atom = 2, .pos = ft.atoms[2].pos, .normal = vec3_create(0.85f, 0.52f, 0.0f), .state = PORT_STATE_EMPTY};
+            ft.ports[0] = (AttachmentPort){.origin_atom = 2, .pos = ft.atoms[2].pos, .normal = vec3_create(0.85f, 0.52f, 0.0f), .state = PORT_STATE_EMPTY, .port_type = PORT_GENERIC};
             break;
         }
 
         // --- 6: Hydrogen Cap (Terminal H) ---
         case 6: {
-            ft.id = "hydrogen_cap";
-            ft.name = "Hydrogen Cap";
+            set_ft_info(&ft, "hydrogen_cap", "Hydrogen Cap");
             ft.is_cap = true;
             ft.num_atoms = 1;
             ft.num_bonds = 0;
@@ -537,8 +573,7 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
 
         // --- 7: Amine Functional Cap (-NH2, Strong H-Bond Donor) ---
         case 7: {
-            ft.id = "amine_cap";
-            ft.name = "Amine Cap (-NH2)";
+            set_ft_info(&ft, "amine_cap", "Amine Cap (-NH2)");
             ft.is_cap = true;
             ft.num_atoms = 3;
             ft.num_bonds = 2;
@@ -574,8 +609,7 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
 
         // --- 8: Hydroxyl Cap (-OH, Sacrificial H-Bond Donor / Toughness) ---
         case 8: {
-            ft.id = "hydroxyl_cap";
-            ft.name = "Hydroxyl Cap (-OH)";
+            set_ft_info(&ft, "hydroxyl_cap", "Hydroxyl Cap (-OH)");
             ft.is_cap = true;
             ft.num_atoms = 2;
             ft.num_bonds = 1;
@@ -603,8 +637,7 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
 
         // --- 9: Bulky Tert-Butyl Cap (-C(CH3)3, High Steric Occlusion) ---
         case 9: {
-            ft.id = "tert_butyl_cap";
-            ft.name = "Tert-Butyl Cap";
+            set_ft_info(&ft, "tert_butyl_cap", "Tert-Butyl Cap");
             ft.is_cap = true;
             ft.num_atoms = 4;
             ft.num_bonds = 3;
@@ -632,8 +665,7 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
 
         // --- 10: Trifluoromethyl Cap (-CF3, High Electron Affinity & Rigidity) ---
         case 10: {
-            ft.id = "trifluoromethyl_cap";
-            ft.name = "Trifluoromethyl Cap (-CF3)";
+            set_ft_info(&ft, "trifluoromethyl_cap", "Trifluoromethyl Cap (-CF3)");
             ft.is_cap = true;
             ft.num_atoms = 4;
             ft.num_bonds = 3;
@@ -664,8 +696,7 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
 
         // --- 11: Cyanovinyl Cap (-C=C-CN, High Polar Surface Area & Stiff Dipole) ---
         case 11: {
-            ft.id = "cyanovinyl_cap";
-            ft.name = "Cyanovinyl Cap (-C=C-CN)";
+            set_ft_info(&ft, "cyanovinyl_cap", "Cyanovinyl Cap (-C=C-CN)");
             ft.is_cap = true;
             ft.num_atoms = 4;
             ft.num_bonds = 3;
@@ -702,6 +733,17 @@ static inline FragmentTemplate get_fragment_template(int frag_idx) {
     return ft;
 }
 
+static inline void init_default_fragment_library(FragmentLibrary* lib) {
+    memset(lib, 0, sizeof(FragmentLibrary));
+    lib->num_fragments = 12;
+    for (int i = 0; i < 12; i++) {
+        lib->fragments[i] = get_fragment_template(i);
+        if (lib->fragments[i].is_scaffold) {
+            lib->scaffold_indices[lib->num_scaffolds++] = i;
+        }
+    }
+}
+
 // Computes total molecular weight of a fragment template
 static inline float get_fragment_mass(int frag_idx) {
     FragmentTemplate ft = get_fragment_template(frag_idx);
@@ -720,16 +762,88 @@ static inline float get_fragment_mass(int frag_idx) {
 static inline float get_max_valence(int atomic_number) {
     switch (atomic_number) {
         case 1:  return 1.0f; // H
+        case 5:  return 3.0f; // B
         case 6:  return 4.0f; // C
         case 7:  return 3.0f; // N (trivalent neutral)
         case 8:  return 2.0f; // O (divalent)
         case 9:  return 1.0f; // F (monovalent)
         case 14: return 4.0f; // Si
-        case 16: return 4.0f; // S
+        case 15: return 5.0f; // P
+        case 16: return 6.0f; // S
         case 17: return 1.0f; // Cl
         case 35: return 1.0f; // Br
+        case 53: return 1.0f; // I
         default: return 4.0f;
     }
+}
+
+// Single-bond covalent radii in Å for dynamic equilibrium bond length computation
+static inline float get_covalent_radius(int z) {
+    switch (z) {
+        case 1:  return 0.31f; // H
+        case 5:  return 0.84f; // B
+        case 6:  return 0.76f; // C
+        case 7:  return 0.71f; // N
+        case 8:  return 0.66f; // O
+        case 9:  return 0.57f; // F
+        case 14: return 1.05f; // Si (~1.63 Å with O)
+        case 15: return 1.07f; // P
+        case 16: return 1.05f; // S
+        case 17: return 1.02f; // Cl
+        case 35: return 1.20f; // Br
+        case 53: return 1.39f; // I
+        default: return 0.76f;
+    }
+}
+
+static inline bool is_halogen(int z) {
+    return (z == 9 || z == 17 || z == 35 || z == 53);
+}
+
+// 16-Bit Typed Reactive Port Compatibility Mask (18 Aerogel Wiki SMIRKS Transforms R01-R18)
+static inline uint16_t get_port_compatibility_mask(uint16_t port_type) {
+    if (port_type == 0 || (port_type & PORT_GENERIC)) {
+        return 0xFFFF; // Compatible with all / generic
+    }
+    uint16_t mask = 0;
+    if (port_type & PORT_SILANOL) {
+        mask |= (PORT_SILANOL | PORT_ALKOXYSILANE | PORT_ISOCYANATE);
+    }
+    if (port_type & PORT_ALKOXYSILANE) {
+        mask |= PORT_SILANOL;
+    }
+    if (port_type & PORT_ISOCYANATE) {
+        mask |= (PORT_ISOCYANATE | PORT_AMINE | PORT_HYDROXYL | PORT_SILANOL | PORT_ANHYDRIDE | PORT_CARBOXYL);
+    }
+    if (port_type & PORT_AMINE) {
+        mask |= (PORT_ISOCYANATE | PORT_ANHYDRIDE | PORT_CARBOXYL | PORT_EPOXIDE);
+    }
+    if (port_type & PORT_ANHYDRIDE) {
+        mask |= (PORT_AMINE | PORT_ISOCYANATE);
+    }
+    if (port_type & PORT_CARBOXYL) {
+        mask |= (PORT_AMINE | PORT_ISOCYANATE);
+    }
+    if (port_type & PORT_HYDROXYL) {
+        mask |= PORT_ISOCYANATE;
+    }
+    if (port_type & PORT_EPOXIDE) {
+        mask |= PORT_AMINE;
+    }
+    if (port_type & PORT_THIOL) {
+        mask |= PORT_VINYL;
+    }
+    if (port_type & PORT_VINYL) {
+        mask |= (PORT_THIOL | PORT_VINYL);
+    }
+    return mask;
+}
+
+static inline bool check_port_chemical_compatibility(uint16_t type_a, uint16_t type_b) {
+    if (type_a == 0 || type_b == 0) return true;
+    if ((type_a & PORT_GENERIC) || (type_b & PORT_GENERIC)) return true;
+    uint16_t compat_a = get_port_compatibility_mask(type_a);
+    return (compat_a & type_b) != 0;
 }
 
 // Computes current effective covalent bond order sum for an atom in the graph
@@ -776,12 +890,14 @@ static inline bool check_valence_saturation(const MolecularGraph* graph, int por
     float current_val = get_atom_current_valence(graph, origin_atom);
     float max_origin_val = get_max_valence(graph->atoms[origin_atom].atomic_number);
     if (current_val + 1.0f > max_origin_val + 0.01f) {
-        return false; // Origin atom is valence saturated (e.g. Carbon > 4 or Nitrogen > 3)
+        return false; // Origin atom is valence saturated
     }
 
-    // Check fragment attachment atom 0 valency
-    float ft_internal_val = get_fragment_atom_internal_valence(ft, 0);
-    float max_ft_val = get_max_valence(ft->atoms[0].atomic_number);
+    // Check fragment attachment root atom valency
+    int root_atom = ft->root_atom_idx;
+    if (root_atom < 0 || root_atom >= ft->num_atoms) root_atom = 0;
+    float ft_internal_val = get_fragment_atom_internal_valence(ft, root_atom);
+    float max_ft_val = get_max_valence(ft->atoms[root_atom].atomic_number);
     if (ft_internal_val + 1.0f > max_ft_val + 0.01f) {
         return false; // Incoming fragment root atom is valence saturated
     }
@@ -822,6 +938,7 @@ static inline void compute_graph_adjacency_128(const MolecularGraph* graph, Bitm
 
 // Computes SE(3) rigid forward-projection coordinates for a candidate fragment on a target port
 static inline void compute_fragment_transformed_positions(
+    const MolecularGraph* graph,
     const AttachmentPort* p_a,
     const FragmentTemplate* ft,
     Vec3* out_positions,
@@ -829,19 +946,35 @@ static inline void compute_fragment_transformed_positions(
     Vec3* out_trans,
     Vec3* out_centroid
 ) {
-    Vec3 p_b = ft->atoms[0].pos;
+    int root_idx = ft->root_atom_idx;
+    if (root_idx < 0 || root_idx >= ft->num_atoms) root_idx = 0;
+    Vec3 p_b = ft->atoms[root_idx].pos;
+
     Vec3 c_frag = vec3_create(0.0f, 0.0f, 0.0f);
     for (int k = 0; k < ft->num_atoms; k++) {
         c_frag = vec3_add(c_frag, ft->atoms[k].pos);
     }
     c_frag = vec3_scale(c_frag, 1.0f / (float)ft->num_atoms);
 
-    Vec3 delta_c = vec3_sub(p_b, c_frag);
-    Vec3 u_b = (vec3_norm(delta_c) > 1e-3f) ? vec3_normalize(delta_c) : vec3_create(-1.0f, 0.0f, 0.0f);
+    Vec3 u_b;
+    if (vec3_norm(ft->root_normal) > 1e-3f) {
+        u_b = vec3_normalize(ft->root_normal);
+    } else {
+        Vec3 delta_c = vec3_sub(p_b, c_frag);
+        u_b = (vec3_norm(delta_c) > 1e-3f) ? vec3_normalize(delta_c) : vec3_create(-1.0f, 0.0f, 0.0f);
+    }
+
     Vec3 target_u = vec3_scale(p_a->normal, -1.0f);
     Mat3 R = mat3_align_vectors(u_b, target_u);
 
-    float d_bond = 1.48f;
+    // Dynamic equilibrium bond length from covalent radii
+    int z_origin = (graph && p_a->origin_atom >= 0 && p_a->origin_atom < graph->num_atoms) ? graph->atoms[p_a->origin_atom].atomic_number : 6;
+    int z_frag = ft->atoms[root_idx].atomic_number;
+    float r1 = get_covalent_radius(z_origin);
+    float r2 = get_covalent_radius(z_frag);
+    float d_bond = r1 + r2;
+    if (d_bond < 1.1f) d_bond = 1.48f;
+
     Vec3 bond_disp = vec3_scale(p_a->normal, d_bond);
     Vec3 target_pos = vec3_add(p_a->pos, bond_disp);
     Vec3 rotated_pb = mat3_vec3_mul(R, p_b);
@@ -911,7 +1044,7 @@ static inline bool check_hard_sphere_collision(
     return true;
 }
 
-// 3. Trajectory Weight Ceilings Mask: Dynamically masks fragments exceeding remaining weight budget
+// 3. Trajectory Weight Ceilings Mask
 static inline bool check_weight_ceiling(const MolecularGraph* graph, int frag_idx, float max_mw) {
     if (max_mw <= 0.0f) return true;
     float current_mw = 0.0f;
@@ -920,45 +1053,110 @@ static inline bool check_weight_ceiling(const MolecularGraph* graph, int frag_id
     }
     float frag_mw = get_fragment_mass(frag_idx);
     if (current_mw + frag_mw > max_mw) {
-        return false; // Weight ceiling exceeded
+        return false;
     }
     return true;
 }
 
-// 4. Heteroatom Isolation Mask: Blocks unstable energetic chains (O-O peroxides, N-N azo/azides, S-S persulfides)
+// 4. Heteroatom Isolation Mask: Blocks unstable energetic chains (O-O peroxides, N-O, Hal-Hal, Si-Si)
+// Permitting Si-O siloxane and C(=O)-N amide/imide/urea bonds
 static inline bool check_heteroatom_isolation(const MolecularGraph* graph, int port_idx, const FragmentTemplate* ft) {
+    if (port_idx < 0 || port_idx >= graph->num_ports) return false;
     int origin_atom = graph->ports[port_idx].origin_atom;
+    if (origin_atom < 0 || origin_atom >= graph->num_atoms) return false;
     int z_origin = graph->atoms[origin_atom].atomic_number;
-    int z_frag = ft->atoms[0].atomic_number;
+    int root_atom = ft->root_atom_idx;
+    if (root_atom < 0 || root_atom >= ft->num_atoms) root_atom = 0;
+    int z_frag = ft->atoms[root_atom].atomic_number;
 
-    // Reject direct bonding of identical heteroatoms (Z > 6: N, O, S, F, etc.)
-    if (z_origin > 6 && z_origin == z_frag) {
-        return false; // Blocks -O-O-, -N-N-, -S-S-
+    // Explicitly forbidden unstable bonds:
+    // 1. O-O peroxides (Z=8 to Z=8)
+    if (z_origin == 8 && z_frag == 8) return false;
+    // 2. N-O / O-N unstable bonds (Z=7 to Z=8 or Z=8 to Z=7)
+    if ((z_origin == 7 && z_frag == 8) || (z_origin == 8 && z_frag == 7)) return false;
+    // 3. Hal-Hal bonds (F, Cl, Br, I)
+    if (is_halogen(z_origin) && is_halogen(z_frag)) return false;
+    // 4. Si-Si bonds (Z=14 to Z=14)
+    if (z_origin == 14 && z_frag == 14) return false;
+    // 5. S-S persulfides
+    if (z_origin == 16 && z_frag == 16) return false;
+    // 6. O-S unstable bonds
+    if ((z_origin == 8 && z_frag == 16) || (z_origin == 16 && z_frag == 8)) return false;
+    // 7. Halogen to heteroatom bonds
+    if (is_halogen(z_origin) && (z_frag == 7 || z_frag == 8 || z_frag == 16)) return false;
+    if (is_halogen(z_frag) && (z_origin == 7 || z_origin == 8 || z_origin == 16)) return false;
+
+    // Si-O (14-8) and C(=O)-N bonds are explicitly permitted!
+    return true;
+}
+
+// Unified attachment validation using FragmentTemplate
+static inline bool is_attachment_valid_with_template(
+    const MolecularGraph* graph,
+    int port_idx,
+    const FragmentTemplate* ft,
+    float max_mw,
+    Vec3* out_pos,
+    Mat3* out_R,
+    Vec3* out_trans,
+    const Bitmask128* origin_adj_mask
+) {
+    if (port_idx < 0 || port_idx >= graph->num_ports) return false;
+    if (graph->ports[port_idx].state != PORT_STATE_EMPTY) return false;
+    if (!ft) return false;
+
+    if (graph->num_atoms + ft->num_atoms > MAX_ATOMS) return false;
+    if (graph->num_bonds + ft->num_bonds + 1 > MAX_BONDS) return false;
+    if (graph->num_ports + ft->num_ports > MAX_PORTS) return false;
+
+    // 1. Trajectory Weight Ceiling
+    if (max_mw > 0.0f) {
+        float current_mw = 0.0f;
+        for (int i = 0; i < graph->num_atoms; i++) current_mw += graph->atoms[i].mass;
+        float frag_mw = 0.0f;
+        for (int i = 0; i < ft->num_atoms; i++) frag_mw += ft->atoms[i].mass;
+        if (current_mw + frag_mw > max_mw) return false;
     }
 
-    // Reject unstable O-heteroatom chains (e.g. -O-N-, -O-S-)
-    if (z_origin == 8 && (z_frag == 7 || z_frag == 16)) {
-        return false;
-    }
-    if (z_frag == 8 && (z_origin == 7 || z_origin == 16)) {
-        return false;
-    }
+    // 2. Valence Saturation
+    if (!check_valence_saturation(graph, port_idx, ft)) return false;
 
-    // Check 3-heteroatom contiguous chain formation: if origin atom is already bonded to a heteroatom,
-    // prevent bonding another heteroatom to it (which creates X-Y-Z energetic chain)
-    if (z_origin > 6 && z_frag > 6) {
-        return false;
-    }
-    if (z_frag > 6) {
+    // 3. Heteroatom Isolation (unstable bonds)
+    if (!check_heteroatom_isolation(graph, port_idx, ft)) return false;
+
+    // 4. 16-Bit Typed Reactive Port Chemical Compatibility
+    uint16_t type_a = graph->ports[port_idx].port_type;
+    uint16_t type_b = ft->root_port_type;
+    if (!check_port_chemical_compatibility(type_a, type_b)) return false;
+
+    // 5. Hard-Sphere Steric Probing with 128-bit bitmask 1-3 exclusion
+    Vec3 transformed_pos[96];
+    Mat3 R;
+    Vec3 trans;
+    Vec3 centroid;
+    compute_fragment_transformed_positions(graph, &graph->ports[port_idx], ft, transformed_pos, &R, &trans, &centroid);
+
+    Bitmask128 local_adj;
+    const Bitmask128* mask_to_use = origin_adj_mask;
+    if (!mask_to_use) {
+        int origin = graph->ports[port_idx].origin_atom;
+        memset(&local_adj, 0, sizeof(Bitmask128));
         for (int b = 0; b < graph->num_bonds; b++) {
-            int nbr = -1;
-            if (graph->bonds[b].atom_u == origin_atom) nbr = graph->bonds[b].atom_v;
-            else if (graph->bonds[b].atom_v == origin_atom) nbr = graph->bonds[b].atom_u;
-            if (nbr >= 0 && nbr < graph->num_atoms && graph->atoms[nbr].atomic_number > 6) {
-                return false; // Would form contiguous heteroatom sequence
-            }
+            if (graph->bonds[b].atom_u == origin) bitmask128_set(&local_adj, graph->bonds[b].atom_v);
+            else if (graph->bonds[b].atom_v == origin) bitmask128_set(&local_adj, graph->bonds[b].atom_u);
         }
+        mask_to_use = &local_adj;
     }
+
+    if (!check_hard_sphere_collision(graph, port_idx, ft, transformed_pos, centroid, mask_to_use)) {
+        return false;
+    }
+
+    if (out_pos) {
+        for (int k = 0; k < ft->num_atoms; k++) out_pos[k] = transformed_pos[k];
+    }
+    if (out_R) *out_R = R;
+    if (out_trans) *out_trans = trans;
 
     return true;
 }
@@ -974,53 +1172,9 @@ static inline bool is_attachment_valid_with_adj(
     Vec3* out_trans,
     const Bitmask128* origin_adj_mask
 ) {
-    if (port_idx < 0 || port_idx >= graph->num_ports) return false;
-    if (graph->ports[port_idx].state != PORT_STATE_EMPTY) return false;
-    if (frag_idx < 0 || frag_idx >= 12) return false;
-
+    if (frag_idx < 0 || frag_idx >= MAX_FRAGMENT_SLOTS) return false;
     FragmentTemplate ft = get_fragment_template(frag_idx);
-    if (graph->num_atoms + ft.num_atoms > MAX_ATOMS) return false;
-    if (graph->num_bonds + ft.num_bonds + 1 > MAX_BONDS) return false;
-
-    // 1. Trajectory Weight Ceiling
-    if (!check_weight_ceiling(graph, frag_idx, max_mw)) return false;
-
-    // 2. Valence Saturation
-    if (!check_valence_saturation(graph, port_idx, &ft)) return false;
-
-    // 3. Heteroatom Isolation
-    if (!check_heteroatom_isolation(graph, port_idx, &ft)) return false;
-
-    // 4. Hard-Sphere Steric Probing with 128-bit bitmask 1-3 exclusion
-    Vec3 transformed_pos[16];
-    Mat3 R;
-    Vec3 trans;
-    Vec3 centroid;
-    compute_fragment_transformed_positions(&graph->ports[port_idx], &ft, transformed_pos, &R, &trans, &centroid);
-
-    Bitmask128 local_adj;
-    const Bitmask128* mask_to_use = origin_adj_mask;
-    if (!mask_to_use) {
-        int origin = graph->ports[port_idx].origin_atom;
-        memset(&local_adj, 0, sizeof(Bitmask128));
-        for (int b = 0; b < graph->num_bonds; b++) {
-            if (graph->bonds[b].atom_u == origin) bitmask128_set(&local_adj, graph->bonds[b].atom_v);
-            else if (graph->bonds[b].atom_v == origin) bitmask128_set(&local_adj, graph->bonds[b].atom_u);
-        }
-        mask_to_use = &local_adj;
-    }
-
-    if (!check_hard_sphere_collision(graph, port_idx, &ft, transformed_pos, centroid, mask_to_use)) {
-        return false;
-    }
-
-    if (out_pos) {
-        for (int k = 0; k < ft.num_atoms; k++) out_pos[k] = transformed_pos[k];
-    }
-    if (out_R) *out_R = R;
-    if (out_trans) *out_trans = trans;
-
-    return true;
+    return is_attachment_valid_with_template(graph, port_idx, &ft, max_mw, out_pos, out_R, out_trans, origin_adj_mask);
 }
 
 static inline bool is_attachment_valid(
@@ -1038,37 +1192,45 @@ static inline bool is_attachment_valid(
 // -------------------------------------------------------------
 // SE(3) Rigid-Body Attachment Execution
 // -------------------------------------------------------------
-static inline bool rigid_body_attach(MolecularGraph* graph, int port_idx, int frag_idx) {
-    Vec3 transformed_pos[16];
+static inline bool rigid_body_attach_with_template(MolecularGraph* graph, int port_idx, const FragmentTemplate* ft) {
+    Vec3 transformed_pos[96];
     Mat3 R;
     Vec3 trans;
 
-    if (!is_attachment_valid(graph, port_idx, frag_idx, 0.0f, transformed_pos, &R, &trans)) {
+    if (!is_attachment_valid_with_template(graph, port_idx, ft, 0.0f, transformed_pos, &R, &trans, NULL)) {
         return false;
     }
 
-    FragmentTemplate ft = get_fragment_template(frag_idx);
     AttachmentPort* p_a = &graph->ports[port_idx];
-
     int atom_offset = graph->num_atoms;
-    for (int i = 0; i < ft.num_atoms; i++) {
-        AtomSite site = ft.atoms[i];
+    int max_ring_in_ft = 0;
+
+    for (int i = 0; i < ft->num_atoms; i++) {
+        AtomSite site = ft->atoms[i];
         site.pos = transformed_pos[i];
+        if (site.ring_id > 0) {
+            if (site.ring_id > max_ring_in_ft) max_ring_in_ft = site.ring_id;
+            site.ring_id += graph->num_rings;
+        }
         graph->atoms[atom_offset + i] = site;
     }
-    graph->num_atoms += ft.num_atoms;
+    graph->num_atoms += ft->num_atoms;
+    graph->num_rings += max_ring_in_ft;
+
+    int root_atom = ft->root_atom_idx;
+    if (root_atom < 0 || root_atom >= ft->num_atoms) root_atom = 0;
 
     int bond_idx = graph->num_bonds;
     graph->bonds[bond_idx] = (Bond){
         .atom_u = p_a->origin_atom,
-        .atom_v = atom_offset,
+        .atom_v = atom_offset + root_atom,
         .bond_order = 1,
         .is_rotatable = true
     };
     graph->num_bonds++;
 
-    for (int b = 0; b < ft.num_bonds; b++) {
-        Bond nb = ft.bonds[b];
+    for (int b = 0; b < ft->num_bonds; b++) {
+        Bond nb = ft->bonds[b];
         nb.atom_u += atom_offset;
         nb.atom_v += atom_offset;
         graph->bonds[graph->num_bonds++] = nb;
@@ -1076,9 +1238,9 @@ static inline bool rigid_body_attach(MolecularGraph* graph, int port_idx, int fr
 
     p_a->state = PORT_STATE_OCCUPIED;
 
-    for (int p = 0; p < ft.num_ports; p++) {
+    for (int p = 0; p < ft->num_ports; p++) {
         if (graph->num_ports < MAX_PORTS) {
-            AttachmentPort np = ft.ports[p];
+            AttachmentPort np = ft->ports[p];
             Vec3 rot_port_pos = mat3_vec3_mul(R, np.pos);
             np.pos = vec3_add(rot_port_pos, trans);
             np.normal = vec3_normalize(mat3_vec3_mul(R, np.normal));
@@ -1094,6 +1256,26 @@ static inline bool rigid_body_attach(MolecularGraph* graph, int port_idx, int fr
     return true;
 }
 
+static inline bool rigid_body_attach_with_lib(MolecularGraph* graph, const FragmentLibrary* lib, int port_idx, int frag_idx) {
+    if (!lib || frag_idx < 0 || frag_idx >= lib->num_fragments) return false;
+    int cur_idx = graph->num_attached_fragments;
+    bool res = rigid_body_attach_with_template(graph, port_idx, &lib->fragments[frag_idx]);
+    if (res && cur_idx < MAX_FRAGMENTS) {
+        graph->attached_frag_indices[cur_idx] = frag_idx;
+    }
+    return res;
+}
+
+static inline bool rigid_body_attach(MolecularGraph* graph, int port_idx, int frag_idx) {
+    FragmentTemplate ft = get_fragment_template(frag_idx);
+    int cur_idx = graph->num_attached_fragments;
+    bool res = rigid_body_attach_with_template(graph, port_idx, &ft);
+    if (res && cur_idx < MAX_FRAGMENTS) {
+        graph->attached_frag_indices[cur_idx] = frag_idx;
+    }
+    return res;
+}
+
 // -------------------------------------------------------------
 // Analytical Electronegativity Equalization Method (EEM)
 // -------------------------------------------------------------
@@ -1106,9 +1288,11 @@ static inline void get_atom_eem_parameters(int z, float* chi, float* eta) {
         case 8:  *chi = 8.51f; *eta = 7.42f; break; // O
         case 9:  *chi = 10.41f; *eta = 8.94f; break; // F
         case 14: *chi = 4.16f; *eta = 3.38f; break; // Si
+        case 15: *chi = 5.80f; *eta = 4.50f; break; // P
         case 16: *chi = 6.22f; *eta = 4.60f; break; // S
         case 17: *chi = 8.29f; *eta = 6.08f; break; // Cl
         case 35: *chi = 7.59f; *eta = 5.25f; break; // Br
+        case 53: *chi = 6.76f; *eta = 4.70f; break; // I
         default: *chi = 5.00f; *eta = 5.00f; break;
     }
 }
@@ -1206,25 +1390,32 @@ static inline float compute_generalized_born_solvation_kcal(const MolecularGraph
 // -------------------------------------------------------------
 // Initialize Base Scaffold Molecule
 // -------------------------------------------------------------
-static inline void init_base_scaffold(MolecularGraph* graph, int scaffold_frag_idx) {
+static inline void init_base_scaffold_from_template(MolecularGraph* graph, const FragmentTemplate* ft) {
     memset(graph, 0, sizeof(MolecularGraph));
-    FragmentTemplate ft = get_fragment_template(scaffold_frag_idx);
-
-    graph->num_atoms = ft.num_atoms;
-    graph->num_bonds = ft.num_bonds;
-    graph->num_ports = ft.num_ports;
+    graph->num_atoms = ft->num_atoms;
+    graph->num_bonds = ft->num_bonds;
+    graph->num_ports = ft->num_ports;
     graph->num_attached_fragments = 0;
+    int max_ring = 0;
 
-    for (int i = 0; i < ft.num_atoms; i++) {
-        graph->atoms[i] = ft.atoms[i];
+    for (int i = 0; i < ft->num_atoms; i++) {
+        graph->atoms[i] = ft->atoms[i];
+        if (graph->atoms[i].ring_id > max_ring) max_ring = graph->atoms[i].ring_id;
     }
-    for (int b = 0; b < ft.num_bonds; b++) {
-        graph->bonds[b] = ft.bonds[b];
+    graph->num_rings = max_ring;
+
+    for (int b = 0; b < ft->num_bonds; b++) {
+        graph->bonds[b] = ft->bonds[b];
     }
-    for (int p = 0; p < ft.num_ports; p++) {
-        graph->ports[p] = ft.ports[p];
+    for (int p = 0; p < ft->num_ports; p++) {
+        graph->ports[p] = ft->ports[p];
     }
     equilibrate_graph_charges_eem(graph);
+}
+
+static inline void init_base_scaffold(MolecularGraph* graph, int scaffold_frag_idx) {
+    FragmentTemplate ft = get_fragment_template(scaffold_frag_idx);
+    init_base_scaffold_from_template(graph, &ft);
 }
 
 #endif // MOL_GRAPH_H

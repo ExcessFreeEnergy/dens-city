@@ -1,9 +1,7 @@
 """
 Universal Generalized Born (GB) Electrostatic Solvation Engine.
-Evaluates context-dependent dielectric hydration free energy ΔG_GB directly on device
-using Hawkins-Cramer-Truhlar / Grycuk effective Born radii and Still's pairwise equation.
-
-Adheres strictly to tinygrad tensor-native operations and zero-sync GPU gather execution.
+Evaluates context-dependent dielectric hydration free energy ΔG_GB on device
+using Hawkins-Cramer-Truhlar / Grycuk effective Born radii and Still's equation.
 """
 
 from __future__ import annotations
@@ -11,74 +9,63 @@ from __future__ import annotations
 from typing import Optional
 
 from tinygrad import Tensor, dtypes
-from tinygrad.helpers import TRAINING
 
-
-def _build_bondi_radii_table() -> list[float]:
-    """Builds static Bondi intrinsic van der Waals radii lookup table up to Z=118."""
-    radii = [2.00] * 119
-    radii[0] = 0.00  # Padding / dummy
-    radii[1] = 1.20  # H
-    radii[2] = 1.40  # He
-    radii[3] = 1.82  # Li
-    radii[4] = 1.53  # Be
-    radii[5] = 1.92  # B
-    radii[6] = 1.70  # C
-    radii[7] = 1.55  # N
-    radii[8] = 1.52  # O
-    radii[9] = 1.47  # F
-    radii[10] = 1.54  # Ne
-    radii[11] = 2.27  # Na
-    radii[12] = 1.73  # Mg
-    radii[13] = 1.84  # Al
-    radii[14] = 2.10  # Si
-    radii[15] = 1.80  # P
-    radii[16] = 1.80  # S
-    radii[17] = 1.75  # Cl
-    radii[18] = 1.88  # Ar
-    radii[19] = 2.75  # K
-    radii[20] = 2.31  # Ca
-    radii[35] = 1.85  # Br
-    radii[53] = 1.98  # I
-    return radii
-
+_BONDI_OVERRIDES: dict[int, float] = {
+    0: 0.00,
+    1: 1.20,
+    2: 1.40,
+    3: 1.82,
+    4: 1.53,
+    5: 1.92,
+    6: 1.70,
+    7: 1.55,
+    8: 1.52,
+    9: 1.47,
+    10: 1.54,
+    11: 2.27,
+    12: 1.73,
+    13: 1.84,
+    14: 2.10,
+    15: 1.80,
+    16: 1.80,
+    17: 1.75,
+    18: 1.88,
+    19: 2.75,
+    20: 2.31,
+    35: 1.85,
+    53: 1.98,
+}
+BONDI_VDW_RADII_TABLE: tuple[float, ...] = tuple(_BONDI_OVERRIDES.get(z, 2.00) for z in range(119))
 
 _BONDI_RADII_TENSOR: Optional[Tensor] = None
 _PAULING_CHI_TENSOR: Optional[Tensor] = None
-
-
-def get_bondi_radii_tensor() -> Tensor:
-    """Lazily allocates and realizes the static Bondi radii tensor on GPU device."""
-    global _BONDI_RADII_TENSOR
-    if _BONDI_RADII_TENSOR is None:
-        _BONDI_RADII_TENSOR = Tensor(_build_bondi_radii_table(), dtype=dtypes.float32).realize()
-    return _BONDI_RADII_TENSOR
-
-
-def get_pauling_chi_tensor() -> Tensor:
-    """Lazily allocates and realizes the static Pauling electronegativity tensor on GPU device."""
-    global _PAULING_CHI_TENSOR
-    if _PAULING_CHI_TENSOR is None:
-        from dens_city.utils.materials import PAULING_ELECTRONEGATIVITIES
-
-        chi_table = [0.0] * 119
-        for z_val, chi_val in PAULING_ELECTRONEGATIVITIES.items():
-            if 0 <= z_val <= 118:
-                chi_table[z_val] = float(chi_val)
-        _PAULING_CHI_TENSOR = Tensor(chi_table, dtype=dtypes.float32).realize()
-    return _PAULING_CHI_TENSOR
-
 
 # Coulomb electrostatic constant in kcal * Å / (e^2 * mol)
 COULOMB_KCAL_A = 332.06371
 
 
+def get_bondi_radii_tensor() -> Tensor:
+    """Lazily allocates and realizes the static Bondi radii tensor on device."""
+    global _BONDI_RADII_TENSOR
+    if _BONDI_RADII_TENSOR is None:
+        _BONDI_RADII_TENSOR = Tensor(list(BONDI_VDW_RADII_TABLE), dtype=dtypes.float32).realize()
+    return _BONDI_RADII_TENSOR
+
+
+def get_pauling_chi_tensor() -> Tensor:
+    """Lazily allocates and realizes the static Pauling electronegativity tensor on device."""
+    global _PAULING_CHI_TENSOR
+    if _PAULING_CHI_TENSOR is None:
+        from dens_city.utils.materials import PAULING_ELECTRONEGATIVITIES
+
+        # Padding dummy atoms have Z=0 and must remain 0.0; unknown heavy elements also default neutral (0.0) in GB.
+        chi_table = [float(PAULING_ELECTRONEGATIVITIES.get(z, 0.0)) for z in range(119)]
+        _PAULING_CHI_TENSOR = Tensor(chi_table, dtype=dtypes.float32).realize()
+    return _PAULING_CHI_TENSOR
+
+
 class GeneralizedBornSolvation:
-    """
-    Tensor-native Universal Generalized Born (GB) Solvation Functional.
-    Computes electrostatic polarization free energy in arbitrary dielectric solvent
-    from dynamic quantum partial charges q(x), atomic numbers Z, and Cartesian coordinates x.
-    """
+    """Tensor-native Universal Generalized Born (GB) Solvation Functional."""
 
     def __init__(
         self,
@@ -88,62 +75,70 @@ class GeneralizedBornSolvation:
     ):
         if dielectric_constant is not None and dielectric_constant <= 0.0:
             raise ValueError(f"dielectric_constant must be positive, got {dielectric_constant}")
+        if solute_dielectric <= 0.0:
+            raise ValueError(f"solute_dielectric must be positive, got {solute_dielectric}")
         self.dielectric_constant = float(dielectric_constant) if dielectric_constant is not None else None
         self.solute_dielectric = float(solute_dielectric)
         self.radius_offset_a = float(radius_offset_a)
         self.diag_zero_128 = (1.0 - Tensor.eye(128, dtype=dtypes.float32)).reshape(1, 128, 128, 1).realize()
 
-    def _get_diag_zero(self, N: int) -> Tensor:
-        if N <= 128:
-            return self.diag_zero_128[:, :N, :N, :]
-        return (1.0 - Tensor.eye(N, dtype=dtypes.float32)).reshape(1, N, N, 1)
+    def _get_diag_zero(self, n: int) -> Tensor:
+        if n <= 128:
+            return self.diag_zero_128[:, :n, :n, :]
+        return (1.0 - Tensor.eye(n, dtype=dtypes.float32)).reshape(1, n, n, 1)
 
-    def compute_born_radii(
+    @staticmethod
+    def _normalize_inputs(
+        x: Tensor, atomic_numbers: Tensor, atom_mask: Optional[Tensor]
+    ) -> tuple[Tensor, Tensor, Tensor, int, int]:
+        if len(x.shape) == 2:
+            x = x.reshape(1, -1, 3)
+        b, n, _ = x.shape
+        if len(atomic_numbers.shape) == 1:
+            atomic_numbers = atomic_numbers.reshape(b, n)
+        if atom_mask is None:
+            atom_mask = (atomic_numbers > 0).cast(dtypes.float32).reshape(b, n, 1)
+        elif len(atom_mask.shape) == 2:
+            atom_mask = atom_mask.reshape(b, n, 1)
+        return x, atomic_numbers, atom_mask, b, n
+
+    def _intrinsic_radii(
+        self, atomic_numbers: Tensor, atom_mask: Tensor, b: int, n: int
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Returns (z_clamped, sigma, rho_i) via O(1) device-resident Bondi gather."""
+        z_clamped = atomic_numbers.cast(dtypes.int32).clip(0, 118)
+        sigma = get_bondi_radii_tensor()[z_clamped].reshape(b, n, 1) * atom_mask
+        rho_i = (sigma - self.radius_offset_a).maximum(0.8) * atom_mask
+        return z_clamped, sigma, rho_i
+
+    def _compute_born_radii_lazy(
         self,
         x: Tensor,
-        atomic_numbers: Tensor,
+        sigma: Tensor,
+        rho_i: Tensor,
         atom_mask: Tensor,
-    ) -> Tensor:
-        """
-        Computes effective Born radii alpha_i(x) using Hawkins/Grycuk pairwise volume descreening:
-        1 / alpha_i = 1 / rho_i - 0.5 * sum_{j != i} (sigma_j^3 / (r_ij^4 + soft))
-        x: (B, N, 3)
-        atomic_numbers: (B, N)
-        atom_mask: (B, N, 1)
-        Returns: Tensor of shape (B, N, 1) in Ångströms.
-        """
-        B, N, _ = x.shape
-
-        # 1. Zero-sync O(1) GPU Bondi radii gather
-        bondi_tensor = get_bondi_radii_tensor()
-        z_clamped = atomic_numbers.cast(dtypes.int32).clip(0, 118)
-        sigma = bondi_tensor[z_clamped].reshape(B, N, 1) * atom_mask  # (B, N, 1)
-        rho_i = (sigma - self.radius_offset_a).maximum(0.8) * atom_mask  # (B, N, 1)
-
-        # 2. Pairwise distances d_ij^2 = ||x_i - x_j||^2
-        x_i = x.reshape(B, N, 1, 3)
-        x_j = x.reshape(B, 1, N, 3)
-        diff = x_i - x_j
-        d_sq = (diff * diff).sum(axis=-1, keepdim=True)  # (B, N, N, 1)
+        d_sq: Optional[Tensor] = None,
+        pair_mask: Optional[Tensor] = None,
+    ) -> tuple[Tensor, Tensor, Tensor]:
+        """Lazy Grycuk smooth volume descreening returning (alpha_out, d_sq, pair_mask)."""
+        b, n, _ = x.shape
+        if d_sq is None:
+            diff = x.reshape(b, n, 1, 3) - x.reshape(b, 1, n, 3)
+            d_sq = (diff * diff).sum(axis=-1, keepdim=True)
         d_dist = d_sq.maximum(1e-4).sqrt()
+        if pair_mask is None:
+            pair_mask = atom_mask.reshape(b, n, 1, 1) * atom_mask.reshape(b, 1, n, 1) * self._get_diag_zero(n)
 
-        # 3. Off-diagonal pair validity mask
-        mask_i = atom_mask.reshape(B, N, 1, 1)
-        mask_j = atom_mask.reshape(B, 1, N, 1)
-        diag_zero = self._get_diag_zero(N)
-        pair_mask = mask_i * mask_j * diag_zero
+        denom = (d_dist * d_sq) + (rho_i.reshape(b, n, 1, 1) ** 3)
+        descreen = ((0.12 * (sigma.reshape(b, 1, n, 1) ** 3)) / denom.maximum(0.5)) * pair_mask
+        alpha_i = rho_i * (1.0 + descreen.sum(axis=2) * atom_mask) * atom_mask
+        return alpha_i.maximum(rho_i).minimum(30.0 * atom_mask), d_sq, pair_mask
 
-        # 4. Grycuk smooth volume descreening: alpha_i = rho_i * (1 + sum_{j != i} 0.12 * sigma_j^3 / (r_ij^3 + rho_i^3))
-        sigma_j = sigma.reshape(B, 1, N, 1)
-        rho_i_4d = rho_i.reshape(B, N, 1, 1)
-        denom = (d_dist * d_sq) + (rho_i_4d**3)
-        descreen = ((0.12 * (sigma_j**3)) / denom.maximum(0.5)) * pair_mask  # (B, N, N, 1)
-        integral_i = descreen.sum(axis=2) * atom_mask  # (B, N, 1)
-
-        # 5. Effective Born radius alpha_i >= rho_i (Hawkins/Grycuk descreening up to 30 Å)
-        alpha_i = rho_i * (1.0 + integral_i) * atom_mask
-        alpha_out = alpha_i.maximum(rho_i).minimum(30.0 * atom_mask)
-        return alpha_out if bool(TRAINING) else alpha_out.realize()
+    def compute_born_radii(self, x: Tensor, atomic_numbers: Tensor, atom_mask: Tensor) -> Tensor:
+        """Computes effective Born radii alpha_i(x) in Ångströms with shape (B, N, 1)."""
+        b, n, _ = x.shape
+        _, sigma, rho_i = self._intrinsic_radii(atomic_numbers, atom_mask, b, n)
+        return self._compute_born_radii_lazy(x, sigma, rho_i, atom_mask)[0]
 
     def compute_solvent_descriptors(
         self,
@@ -152,63 +147,28 @@ class GeneralizedBornSolvation:
         atom_mask: Optional[Tensor] = None,
         base_charges: Optional[Tensor] = None,
     ) -> Tensor:
-        """
-        Computes a 4-channel solvent descriptor tensor of shape (B, N, 4):
-        Channel 0: Effective Born radius alpha_i * 0.2 (in Angstroms)
-        Channel 1: Continuous steric buriedness ratio beta_i = alpha_i / rho_i (>= 1.0)
-        Channel 2: 2D topological Pauling baseline charge q_i^base
-        Channel 3: Pauling electronegativity chi_i * 0.25
-        """
-        if len(x.shape) == 2:
-            x = x.reshape(1, -1, 3)
-        B, N, _ = x.shape
+        """Computes 4-channel solvent descriptors (B, N, 4): [0.2*alpha_i, alpha_i/rho_i, q_base, 0.25*chi_i]."""
+        x, atomic_numbers, atom_mask, b, n = self._normalize_inputs(x, atomic_numbers, atom_mask)
+        if b > 1024:
+            return Tensor.cat(
+                *[
+                    self.compute_solvent_descriptors(
+                        x=x[s : min(s + 1024, b)],
+                        atomic_numbers=atomic_numbers[s : min(s + 1024, b)],
+                        atom_mask=atom_mask[s : min(s + 1024, b)],
+                        base_charges=base_charges[s : min(s + 1024, b)] if base_charges is not None else None,
+                    )
+                    for s in range(0, b, 1024)
+                ],
+                dim=0,
+            )
 
-        if B > 1024:
-            desc_list = []
-            for b_start in range(0, B, 1024):
-                b_end = min(b_start + 1024, B)
-                desc_c = self.compute_solvent_descriptors(
-                    x=x[b_start:b_end],
-                    atomic_numbers=atomic_numbers[b_start:b_end],
-                    atom_mask=atom_mask[b_start:b_end] if atom_mask is not None else None,
-                    base_charges=base_charges[b_start:b_end] if base_charges is not None else None,
-                )
-                desc_list.append(desc_c)
-            return Tensor.cat(*desc_list, dim=0)
-
-        if len(atomic_numbers.shape) == 1:
-            atomic_numbers = atomic_numbers.reshape(B, N)
-
-        if atom_mask is None:
-            atom_mask = (atomic_numbers > 0).cast(dtypes.float32).reshape(B, N, 1)
-        elif len(atom_mask.shape) == 2:
-            atom_mask = atom_mask.reshape(B, N, 1)
-
-        bondi_tensor = get_bondi_radii_tensor()
-        z_clamped = atomic_numbers.cast(dtypes.int32).clip(0, 118)
-        sigma = bondi_tensor[z_clamped].reshape(B, N, 1) * atom_mask
-        rho_i = (sigma - self.radius_offset_a).maximum(0.8) * atom_mask
-
-        # 1. Effective Born radius alpha_i
-        alpha_i = self.compute_born_radii(x, atomic_numbers, atom_mask)  # (B, N, 1)
-
-        # 2. Steric buriedness ratio beta_i = alpha_i / rho_i
-        # beta_i ~ 1.0 for surface atoms, beta_i > 1.5 - 2.5 for buried atoms
+        z_clamped, sigma, rho_i = self._intrinsic_radii(atomic_numbers, atom_mask, b, n)
+        alpha_i, _, _ = self._compute_born_radii_lazy(x, sigma, rho_i, atom_mask)
         beta_i = (alpha_i / rho_i.maximum(0.5)) * atom_mask
-
-        # 3. Base charge
-        if base_charges is not None:
-            bq = base_charges.reshape(B, N, 1) * atom_mask
-        else:
-            bq = atom_mask.zeros_like()
-
-        # 4. Pauling Electronegativity (static device tensor)
-        chi_tensor = get_pauling_chi_tensor()
-        chi_i = (chi_tensor[z_clamped].reshape(B, N, 1) * 0.25) * atom_mask  # normalized ~ [0, 1]
-
-        # Stack into (B, N, 4)
-        descriptors = Tensor.cat(alpha_i * 0.2, beta_i, bq, chi_i, dim=-1) * atom_mask
-        return descriptors if bool(TRAINING) else descriptors.realize()
+        bq = base_charges.reshape(b, n, 1) * atom_mask if base_charges is not None else atom_mask.zeros_like()
+        chi_i = (get_pauling_chi_tensor()[z_clamped].reshape(b, n, 1) * 0.25) * atom_mask
+        return Tensor.cat(alpha_i * 0.2, beta_i, bq, chi_i, dim=-1)
 
     def compute_solvation_free_energy(
         self,
@@ -216,80 +176,35 @@ class GeneralizedBornSolvation:
         charges: Tensor,
         atomic_numbers: Tensor,
         atom_mask: Optional[Tensor] = None,
-        dielectric_constant: Optional[float] = None,
+        dielectric_constant: Optional[float | Tensor] = None,
     ) -> Tensor:
-        """
-        Computes total Generalized Born electrostatic solvation free energy ΔG_GB in kcal/mol.
-        x: (B, N, 3)
-        charges: (B, N) or (B, N, 1)
-        atomic_numbers: (B, N)
-        atom_mask: Optional (B, N, 1) or (B, N)
-        dielectric_constant: Optional solvent dielectric constant (overrides instance default)
-        Returns: Tensor of shape (B,) in kcal/mol.
-        """
-        if len(x.shape) == 2:
-            x = x.reshape(1, -1, 3)
-        B, N, _ = x.shape
-
-        if len(charges.shape) == 2:
-            q = charges.reshape(B, N, 1)
-        else:
-            q = charges.reshape(B, N, 1)
-
-        if len(atomic_numbers.shape) == 1:
-            atomic_numbers = atomic_numbers.reshape(B, N)
-
-        if atom_mask is None:
-            atom_mask = (atomic_numbers > 0).cast(dtypes.float32).reshape(B, N, 1)
-        elif len(atom_mask.shape) == 2:
-            atom_mask = atom_mask.reshape(B, N, 1)
-
+        """Computes Generalized Born electrostatic solvation free energy ΔG_GB (B,) in kcal/mol."""
+        x, atomic_numbers, atom_mask, b, n = self._normalize_inputs(x, atomic_numbers, atom_mask)
         eps_solv = dielectric_constant if dielectric_constant is not None else self.dielectric_constant
         if eps_solv is None:
             raise ValueError(
                 "Solvent dielectric constant must be explicitly provided (e.g. from SolventProperties or target environment)."
             )
+
         if isinstance(eps_solv, Tensor):
-            eps_factor = 0.5 * ((1.0 / self.solute_dielectric) - (1.0 / eps_solv.maximum(1.0).reshape(B)))
+            eps_factor = 0.5 * ((1.0 / self.solute_dielectric) - (1.0 / eps_solv.maximum(1.0).reshape(b)))
         else:
-            eps_solv_val = max(1.0, float(eps_solv))
-            eps_factor = 0.5 * ((1.0 / self.solute_dielectric) - (1.0 / eps_solv_val))
+            if float(eps_solv) <= 0.0:
+                raise ValueError(f"dielectric_constant must be positive, got {eps_solv}")
+            eps_val = 0.5 * ((1.0 / self.solute_dielectric) - (1.0 / max(1.0, float(eps_solv))))
+            # Fresh 1-element BUFFER avoids Ops.CONST baking AND avoids in-place aliasing across lazy graphs
+            eps_factor = Tensor([eps_val], dtype=dtypes.float32)
 
-        # 1. Evaluate Effective Born Radii alpha_i
-        alpha = self.compute_born_radii(x, atomic_numbers, atom_mask)  # (B, N, 1)
+        _, sigma, rho_i = self._intrinsic_radii(atomic_numbers, atom_mask, b, n)
+        alpha, d_sq, _ = self._compute_born_radii_lazy(x, sigma, rho_i, atom_mask)
 
-        # 2. Solute charges
-        q_real = q * atom_mask
+        # Unified Still (B, N, N) matrix: i==j gives d_sq=0, exp_damp=1 => q_i^2 / max(alpha_i, 0.5) self-energy.
+        q_real = charges.reshape(b, n, 1) * atom_mask
+        mask_ij = atom_mask.reshape(b, n, 1, 1) * atom_mask.reshape(b, 1, n, 1)
+        q_prod = q_real.reshape(b, n, 1, 1) * q_real.reshape(b, 1, n, 1)
+        a_prod = alpha.reshape(b, n, 1, 1) * alpha.reshape(b, 1, n, 1)
+        f_gb = (d_sq + a_prod * (-d_sq / (4.0 * a_prod.maximum(0.25))).exp()).maximum(0.25).sqrt()
 
-        # 3. Self-solvation energy: sum_i q_i^2 / alpha_i
-        self_energy = ((q_real * q_real) / alpha.maximum(0.5)).sum(axis=(1, 2))  # (B,)
-
-        # 4. Pairwise Still interaction equation: sum_{i != j} q_i q_j / f_GB(r_ij, alpha_i, alpha_j)
-        x_i = x.reshape(B, N, 1, 3)
-        x_j = x.reshape(B, 1, N, 3)
-        diff = x_i - x_j
-        d_sq = (diff * diff).sum(axis=-1, keepdim=True)  # (B, N, N, 1)
-
-        q_i = q_real.reshape(B, N, 1, 1)
-        q_j = q_real.reshape(B, 1, N, 1)
-        q_prod = q_i * q_j  # (B, N, N, 1)
-
-        alpha_i = alpha.reshape(B, N, 1, 1)
-        alpha_j = alpha.reshape(B, 1, N, 1)
-        a_prod = alpha_i * alpha_j
-
-        # f_GB(r_ij) = sqrt(r_ij^2 + alpha_i * alpha_j * exp(-r_ij^2 / (4 * alpha_i * alpha_j)))
-        exp_damp = (-d_sq / (4.0 * a_prod.maximum(0.25))).exp()
-        f_gb = (d_sq + a_prod * exp_damp).maximum(0.25).sqrt()
-
-        # Pair mask (excluding diagonal)
-        mask_i = atom_mask.reshape(B, N, 1, 1)
-        mask_j = atom_mask.reshape(B, 1, N, 1)
-        diag_zero = self._get_diag_zero(N)
-        pair_mask = mask_i * mask_j * diag_zero
-
-        pair_energy = ((q_prod / f_gb) * pair_mask).sum(axis=(1, 2, 3))  # (B,)
-
-        # Total Born Solvation Free Energy in kcal/mol
-        total_gb_kcal = -eps_factor * COULOMB_KCAL_A * (self_energy + pair_energy)
-        return total_gb_kcal if bool(TRAINING) else total_gb_kcal.realize()
+        # Two-stage reduction over j then i enables parallel GROUP_REDUCE + float4 UPCAST in Tinygrad.
+        e_per_atom = ((q_prod / f_gb) * mask_ij).sum(axis=(2, 3)).contiguous()
+        return -eps_factor * COULOMB_KCAL_A * e_per_atom.sum(axis=1)

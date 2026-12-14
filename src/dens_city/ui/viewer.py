@@ -14,7 +14,8 @@ from typing import Dict, List, Optional, Tuple, Union
 import pyray as pr
 
 from dens_city.ui.worker import CDFTBGWorker
-from dens_city.utils.materials import AtomSite, Material, MaterialLoader
+from dens_city.utils.materials import AtomSite, Material
+from dens_city.utils.mol2 import MaterialLoader
 
 # Element color palette: (R, G, B, A)
 # Nitrogen uses vibrant emerald green to match standard scientific / crystallographic references

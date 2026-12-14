@@ -78,7 +78,7 @@ class CurriculumSweepRunner:
         )
 
         policy = MolecularSwarmPolicy(
-            obs_size=88,
+            obs_size=getattr(vec_env, "obs_size", 152),
             hidden_size=hypers["hidden_size"],
             recurrent=hypers["recurrent"],
         )

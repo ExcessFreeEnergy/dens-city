@@ -6,21 +6,136 @@ Exposes step, reset, action masking, 3D molecule export to Tripos .mol2, and RDK
 from __future__ import annotations
 
 import ctypes
+import os
 import subprocess
+import tempfile
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import torch
 from rdkit import Chem
+from rdkit.Chem import AllChem
 
 from dens_city.swarm.spec_loader import SwarmSpecLoader
+
+if TYPE_CHECKING:
+    import torch
 
 SWARM_C_DIR = Path(__file__).resolve().parent / "c_src"
 LIB_SO_PATH = SWARM_C_DIR / "cdft_swarm_lib.so"
 
-TOTAL_OBS_SIZE = 88
-TOTAL_ACTION_MASK_SIZE = 29
+TOTAL_OBS_SIZE = 152
+TOTAL_ACTION_MASK_SIZE = 65
+
+
+def get_sybyl_atom_type(
+    z: int,
+    is_aromatic: bool = False,
+    is_amide: bool = False,
+    degree: int = 0,
+    has_double_bond: bool = False,
+    has_triple_bond: bool = False,
+    symbol: Optional[str] = None,
+) -> str:
+    """Consolidated SYBYL atom type resolution for elements across the periodic table."""
+    if z == 14:
+        return "Si"
+    elif z == 5:
+        return "B"
+    elif z == 15:
+        return "P.3" if not is_aromatic else "P"
+    elif z == 53:
+        return "I"
+    elif z == 9:
+        return "F"
+    elif z == 17:
+        return "Cl"
+    elif z == 35:
+        return "Br"
+    elif z == 1:
+        return "H"
+    elif z == 16:
+        return "S.3" if not is_aromatic else "S.2"
+    elif z == 8:
+        if degree == 1 or has_double_bond or is_aromatic:
+            return "O.2"
+        return "O.3"
+    elif z == 7:
+        if is_amide:
+            return "N.am"
+        elif is_aromatic:
+            return "N.ar"
+        elif has_double_bond:
+            return "N.2"
+        elif has_triple_bond:
+            return "N.1"
+        return "N.3"
+    elif z == 6:
+        if is_aromatic:
+            return "C.ar"
+        elif has_double_bond:
+            return "C.2"
+        elif has_triple_bond:
+            return "C.1"
+        return "C.3"
+    return symbol or "C"
+
+
+def assign_sybyl_types_and_gasteiger(mol: Chem.Mol) -> Tuple[List[str], List[float]]:
+    """
+    Computes SYBYL atom types and Gasteiger partial charges for an RDKit molecule.
+    Supports Si (14), B (5), P (15), I (53), C.ar, C.2, C.3, C.1, O.2, O.3, N.am, N.ar, N.1, N.2, N.3, etc.
+    """
+    num_atoms = mol.GetNumAtoms()
+    if num_atoms == 0:
+        return [], []
+
+    charges: List[float] = []
+    try:
+        AllChem.ComputeGasteigerCharges(mol)
+        for a in mol.GetAtoms():
+            val = a.GetDoubleProp("_GasteigerCharge") if a.HasProp("_GasteigerCharge") else 0.0
+            if np.isnan(val) or np.isinf(val):
+                val = 0.0
+            charges.append(float(val))
+    except (ValueError, KeyError, RuntimeError):
+        charges = [0.0] * num_atoms
+
+    def _is_amide_n(a: Chem.Atom) -> bool:
+        if a.GetAtomicNum() != 7:
+            return False
+        for nbr in a.GetNeighbors():
+            if nbr.GetAtomicNum() == 6:
+                for sub_nbr in nbr.GetNeighbors():
+                    if sub_nbr.GetIdx() == a.GetIdx():
+                        continue
+                    if sub_nbr.GetAtomicNum() in (8, 16):
+                        b = mol.GetBondBetweenAtoms(nbr.GetIdx(), sub_nbr.GetIdx())
+                        if b is not None and b.GetBondType() == Chem.BondType.DOUBLE:
+                            return True
+        return False
+
+    types: List[str] = []
+    for a in mol.GetAtoms():
+        z = a.GetAtomicNum()
+        is_aromatic = a.GetIsAromatic()
+        deg = a.GetDegree()
+        has_double = any(b.GetBondType() == Chem.BondType.DOUBLE for b in a.GetBonds())
+        has_triple = any(b.GetBondType() == Chem.BondType.TRIPLE for b in a.GetBonds())
+        is_amide = _is_amide_n(a)
+        types.append(
+            get_sybyl_atom_type(
+                z,
+                is_aromatic=is_aromatic,
+                is_amide=is_amide,
+                degree=deg,
+                has_double_bond=has_double,
+                has_triple_bond=has_triple,
+                symbol=a.GetSymbol(),
+            )
+        )
+
+    return types, charges
 
 
 def ensure_shared_library() -> Path:
@@ -41,220 +156,375 @@ def ensure_shared_library() -> Path:
                 break
 
     if recompile:
+        fd, tmp_name = tempfile.mkstemp(prefix="cdft_swarm_lib.", suffix=".so.tmp", dir=SWARM_C_DIR)
+        os.close(fd)
+        tmp_so = Path(tmp_name)
         cmd = [
             "gcc",
             "-O3",
             "-shared",
             "-fPIC",
-            "-mavx2",
-            "-mfma",
+            "-march=native",
             "-fopenmp",
             f"-I{SWARM_C_DIR}",
             str(c_src),
             "-o",
-            str(LIB_SO_PATH),
+            str(tmp_so),
             "-lm",
         ]
-        subprocess.run(cmd, check=True)
+        try:
+            subprocess.run(cmd, check=True)
+            os.replace(tmp_so, LIB_SO_PATH)
+        except BaseException:
+            tmp_so.unlink(missing_ok=True)
+            raise
 
     return LIB_SO_PATH
 
 
-class CDFTSwarmEnv:
+_TARGET_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_int,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+    ctypes.c_float,
+]
+
+_FRAGMENT_ARGTYPES = [
+    ctypes.c_void_p,
+    ctypes.c_char_p,
+    ctypes.c_char_p,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint16,
+    ctypes.c_float,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_float),
+    ctypes.POINTER(ctypes.c_uint16),
+]
+
+
+class _BaseSwarmEnv:
+    """Shared ctypes lifecycle, target broadcast, and fragment registration for CDFT Swarm envs."""
+
+    _ptr_attr: str = ""
+    _c_prefix: str = ""
+    _CTYPE_SPECS: Tuple[Tuple[List[Any], Any, Tuple[str, ...]], ...] = ()
+
+    def _init_lib(self) -> None:
+        self.lib_path = ensure_shared_library()
+        self.lib = ctypes.CDLL(str(self.lib_path))
+        for argtypes, restype, fn_names in self._CTYPE_SPECS:
+            for fn_name in fn_names:
+                fn = getattr(self.lib, fn_name)
+                fn.argtypes = argtypes
+                fn.restype = restype
+
+    def _c_fn(self, suffix: str) -> Any:
+        return getattr(self.lib, f"{self._c_prefix}{suffix}")
+
+    def _apply_spec_and_targets(
+        self,
+        target_spec: Optional[Dict[str, Any]],
+        spec_yaml_path: Optional[str | Path],
+        spec_path: Optional[str | Path],
+        spec_data: Optional[Dict[str, Any]],
+    ) -> None:
+        actual_spec_path = spec_path or spec_yaml_path
+        if actual_spec_path is not None and spec_data is None:
+            spec_data = SwarmSpecLoader.load_yaml(actual_spec_path)
+        if spec_data is not None:
+            if target_spec is None:
+                target_spec = SwarmSpecLoader.derive_target_spec(spec_data)
+            spec_frags = SwarmSpecLoader.extract_fragments_from_spec(spec_data)
+            if spec_frags:
+                self.clear_fragments()
+                for frag in spec_frags:
+                    self.register_fragment(
+                        frag,
+                        is_scaffold=frag.get("is_scaffold", False),
+                        is_cap=frag.get("is_cap", False),
+                        is_linker=frag.get("is_linker", False),
+                        cost_usd_per_kg=frag.get("cost_usd_per_kg", 50.0),
+                        safety_tier=frag.get("safety_tier", 0),
+                        fragment_id=frag.get("id"),
+                    )
+        if target_spec is not None:
+            self.set_targets(target_spec)
+
+    def set_targets(self, targets: Dict[str, Any]) -> None:
+        """Sets or updates the TargetSpec struct directly in C memory."""
+        ptr = getattr(self, self._ptr_attr, None)
+        if not ptr:
+            return
+        self._c_fn("set_targets")(
+            ptr,
+            ctypes.c_float(float(targets.get("target_elasticity", 0.25))),
+            ctypes.c_float(float(targets.get("target_tensile", 0.25))),
+            ctypes.c_float(float(targets.get("target_toughness", 0.25))),
+            ctypes.c_float(float(targets.get("target_lightweight", 0.25))),
+            ctypes.c_float(float(targets.get("max_solvation_kcal", -3.0))),
+            ctypes.c_float(float(targets.get("min_wall_pressure_bar", 15.0))),
+            ctypes.c_float(float(targets.get("max_molecular_weight", 850.0))),
+            ctypes.c_int(int(targets.get("min_valency", 2))),
+            ctypes.c_float(float(targets.get("sa_threshold", 4.5))),
+            ctypes.c_float(float(targets.get("sa_penalty_slope", 2.0))),
+            ctypes.c_float(float(targets.get("target_shear_modulus_proxy", 0.0))),
+            ctypes.c_float(float(targets.get("target_precursor_cost_usd", 0.0))),
+            ctypes.c_float(float(targets.get("target_safety_tier_penalty", 0.0))),
+            ctypes.c_float(float(targets.get("target_hydrophobic_contact_angle", 0.0))),
+        )
+
+    def clear_fragments(self) -> int:
+        """Clears all dynamically registered fragments from the C environment."""
+        ptr = getattr(self, self._ptr_attr, None)
+        if ptr:
+            return int(self._c_fn("clear_fragments")(ptr))
+        return -1
+
+    def get_num_registered_fragments(self) -> int:
+        """Returns the number of dynamically registered fragments in C memory."""
+        if hasattr(self, "envs"):
+            return self.envs[0].get_num_registered_fragments() if self.envs else 0
+        ptr = getattr(self, self._ptr_attr, None)
+        if ptr:
+            return int(self._c_fn("get_num_fragments")(ptr))
+        return 0
+
+    def register_fragment(
+        self,
+        frag_dict: Dict[str, Any],
+        is_scaffold: bool = False,
+        is_cap: bool = False,
+        is_linker: bool = False,
+        port_type: int = 0x8000,
+        cost_usd_per_kg: float = 0.0,
+        safety_tier: int = 1,
+        fragment_id: Optional[str] = None,
+    ) -> int:
+        """Registers a fragment template into the C fragment library."""
+        ptr = getattr(self, self._ptr_attr, None)
+        if ptr is None:
+            return -1
+
+        name = frag_dict.get("name", "frag")
+        c_id = (fragment_id or name).encode("utf-8")
+        c_name = name.encode("utf-8")
+        atoms = frag_dict.get("atoms", [])
+        bonds = frag_dict.get("bonds", [])
+        ports = frag_dict.get("ports", [])
+        num_atoms, num_bonds, num_ports = len(atoms), len(bonds), len(ports)
+
+        return int(
+            self._c_fn("register_fragment")(
+                ptr,
+                c_id,
+                c_name,
+                ctypes.c_int(1 if is_scaffold else 0),
+                ctypes.c_int(1 if is_cap else 0),
+                ctypes.c_int(1 if is_linker else 0),
+                ctypes.c_uint16(port_type),
+                ctypes.c_float(cost_usd_per_kg),
+                ctypes.c_int(safety_tier),
+                ctypes.c_int(num_atoms),
+                (ctypes.c_float * (num_atoms * 3))(*[c for a in atoms for c in a["pos"]]),
+                (ctypes.c_int * num_atoms)(*[a["atomic_number"] for a in atoms]),
+                (ctypes.c_float * num_atoms)(*[a.get("mass", 12.0) for a in atoms]),
+                (ctypes.c_float * num_atoms)(*[a.get("charge", 0.0) for a in atoms]),
+                (ctypes.c_float * num_atoms)(*[a.get("sigma", 3.4) for a in atoms]),
+                (ctypes.c_float * num_atoms)(*[a.get("epsilon_k", 100.0) for a in atoms]),
+                (ctypes.c_int * num_atoms)(*[1 if a.get("is_aromatic", False) else 0 for a in atoms]),
+                (ctypes.c_int * num_atoms)(*[a.get("ring_id", 0) for a in atoms]),
+                ctypes.c_int(num_bonds),
+                (ctypes.c_int * num_bonds)(*[b["atom_u"] for b in bonds]),
+                (ctypes.c_int * num_bonds)(*[b["atom_v"] for b in bonds]),
+                (ctypes.c_int * num_bonds)(*[b["bond_order"] for b in bonds]),
+                (ctypes.c_int * num_bonds)(*[1 if b.get("is_rotatable", False) else 0 for b in bonds]),
+                ctypes.c_int(num_ports),
+                (ctypes.c_int * num_ports)(*[p["origin_atom"] for p in ports]),
+                (ctypes.c_float * (num_ports * 3))(*[c for p in ports for c in p["pos"]]),
+                (ctypes.c_float * (num_ports * 3))(*[c for p in ports for c in p["normal"]]),
+                (ctypes.c_uint16 * num_ports)(
+                    *[
+                        p.get("port_type", port_type) if p.get("port_type", 0x8000) != 0x8000 else port_type
+                        for p in ports
+                    ]
+                ),
+            )
+        )
+
+    def _require_open_ptr(self) -> Any:
+        ptr = getattr(self, self._ptr_attr, None)
+        if not ptr:
+            raise ValueError(f"{type(self).__name__} is closed")
+        return ptr
+
+    def close(self) -> None:
+        """Frees C environment pointer if owned."""
+        ptr = getattr(self, self._ptr_attr, None) if self._ptr_attr else None
+        if ptr:
+            if getattr(self, "owns_ptr", True):
+                self._c_fn("free")(ptr)
+            setattr(self, self._ptr_attr, None)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class CDFTSwarmEnv(_BaseSwarmEnv):
     """Gymnasium / PufferLib compatible Python interface for the Stage 1 CDFT Swarm Agent."""
+
+    _ptr_attr = "_env_ptr"
+    _c_prefix = "env_"
+    _CTYPE_SPECS = (
+        ([ctypes.c_uint], ctypes.c_void_p, ("env_create",)),
+        ([ctypes.c_void_p], None, ("env_free", "env_reset")),
+        (_TARGET_ARGTYPES, None, ("env_set_targets",)),
+        (
+            [ctypes.c_void_p],
+            ctypes.c_float,
+            (
+                "env_get_r_shear",
+                "env_get_r_cost",
+                "env_get_r_safety",
+                "env_get_r_contact_angle",
+                "env_get_score",
+                "env_get_perf",
+                "env_get_p_wall",
+                "env_get_contact_ratio",
+                "env_get_omega_solv",
+                "env_get_molecular_weight",
+                "env_get_rotatable_fraction",
+                "env_get_aromatic_density",
+                "env_get_pmi_linearity",
+            ),
+        ),
+        (
+            [ctypes.c_void_p],
+            ctypes.c_int,
+            (
+                "env_clear_fragments",
+                "env_get_num_fragments",
+                "env_get_converged",
+                "env_get_hbd_count",
+                "env_get_hba_count",
+                "env_get_num_atoms",
+                "env_get_num_bonds",
+                "env_get_num_ports",
+            ),
+        ),
+        (_FRAGMENT_ARGTYPES, ctypes.c_int, ("env_register_fragment",)),
+        ([ctypes.c_void_p, ctypes.c_float, ctypes.c_float], None, ("env_step",)),
+        ([ctypes.c_void_p], ctypes.POINTER(ctypes.c_float), ("env_get_observations", "env_get_rewards")),
+        ([ctypes.c_void_p], ctypes.POINTER(ctypes.c_uint8), ("env_get_terminals", "env_get_action_mask")),
+        ([ctypes.c_void_p], ctypes.c_uint64, ("env_get_wl_hash",)),
+        (
+            [ctypes.c_void_p, ctypes.c_int],
+            ctypes.c_float,
+            (
+                "env_get_atom_pos_x",
+                "env_get_atom_pos_y",
+                "env_get_atom_pos_z",
+                "env_get_atom_charge",
+                "env_get_atom_sigma",
+                "env_get_atom_epsilon_k",
+            ),
+        ),
+        (
+            [ctypes.c_void_p, ctypes.c_int],
+            ctypes.c_int,
+            (
+                "env_get_atom_z",
+                "env_get_atom_is_aromatic",
+                "env_get_bond_u",
+                "env_get_bond_v",
+                "env_get_bond_order",
+            ),
+        ),
+        (
+            [
+                ctypes.c_void_p,
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_float),
+                ctypes.POINTER(ctypes.c_int),
+            ],
+            ctypes.c_int,
+            ("env_get_atoms_block",),
+        ),
+        ([ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)], ctypes.c_int, ("env_get_atom_exclusions",)),
+    )
 
     def __init__(
         self,
         target_spec: Optional[Dict[str, Any]] = None,
         spec_yaml_path: Optional[str | Path] = None,
+        spec_path: Optional[str | Path] = None,
+        spec_data: Optional[Dict[str, Any]] = None,
         seed: int = 42,
         env_ptr: Optional[ctypes.c_void_p] = None,
         owns_ptr: bool = True,
     ):
-        self.lib_path = ensure_shared_library()
-        self.lib = ctypes.CDLL(str(self.lib_path))
-
-        # Setup ctypes signatures
-        self.lib.env_create.argtypes = [ctypes.c_uint]
-        self.lib.env_create.restype = ctypes.c_void_p
-
-        self.lib.env_free.argtypes = [ctypes.c_void_p]
-        self.lib.env_free.restype = None
-
-        self.lib.env_set_targets.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_int,
-        ]
-        self.lib.env_set_targets.restype = None
-
-        self.lib.env_reset.argtypes = [ctypes.c_void_p]
-        self.lib.env_reset.restype = None
-
-        self.lib.env_step.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_float]
-        self.lib.env_step.restype = None
-
-        self.lib.env_get_observations.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_observations.restype = ctypes.POINTER(ctypes.c_float)
-
-        self.lib.env_get_rewards.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_rewards.restype = ctypes.POINTER(ctypes.c_float)
-
-        self.lib.env_get_terminals.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_terminals.restype = ctypes.POINTER(ctypes.c_uint8)
-
-        self.lib.env_get_action_mask.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_action_mask.restype = ctypes.POINTER(ctypes.c_uint8)
-
-        self.lib.env_get_p_wall.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_p_wall.restype = ctypes.c_float
-
-        self.lib.env_get_contact_ratio.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_contact_ratio.restype = ctypes.c_float
-
-        self.lib.env_get_wl_hash.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_wl_hash.restype = ctypes.c_uint64
-
-        self.lib.env_get_omega_solv.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_omega_solv.restype = ctypes.c_float
-
-        self.lib.env_get_converged.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_converged.restype = ctypes.c_int
-
-        self.lib.env_get_molecular_weight.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_molecular_weight.restype = ctypes.c_float
-
-        self.lib.env_get_rotatable_fraction.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_rotatable_fraction.restype = ctypes.c_float
-
-        self.lib.env_get_aromatic_density.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_aromatic_density.restype = ctypes.c_float
-
-        self.lib.env_get_pmi_linearity.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_pmi_linearity.restype = ctypes.c_float
-
-        self.lib.env_get_hbd_count.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_hbd_count.restype = ctypes.c_int
-
-        self.lib.env_get_hba_count.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_hba_count.restype = ctypes.c_int
-
-        self.lib.env_get_num_atoms.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_num_atoms.restype = ctypes.c_int
-
-        self.lib.env_get_num_bonds.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_num_bonds.restype = ctypes.c_int
-
-        self.lib.env_get_num_ports.argtypes = [ctypes.c_void_p]
-        self.lib.env_get_num_ports.restype = ctypes.c_int
-
-        self.lib.env_get_atom_pos_x.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_pos_x.restype = ctypes.c_float
-
-        self.lib.env_get_atom_pos_y.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_pos_y.restype = ctypes.c_float
-
-        self.lib.env_get_atom_pos_z.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_pos_z.restype = ctypes.c_float
-
-        self.lib.env_get_atom_z.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_z.restype = ctypes.c_int
-
-        self.lib.env_get_atom_is_aromatic.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_is_aromatic.restype = ctypes.c_int
-
-        self.lib.env_get_atom_charge.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_charge.restype = ctypes.c_float
-
-        self.lib.env_get_atom_sigma.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_sigma.restype = ctypes.c_float
-
-        self.lib.env_get_atom_epsilon_k.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_atom_epsilon_k.restype = ctypes.c_float
-
-        self.lib.env_get_atoms_block.argtypes = [
-            ctypes.c_void_p,
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(ctypes.c_float),
-            ctypes.POINTER(ctypes.c_int),
-        ]
-        self.lib.env_get_atoms_block.restype = ctypes.c_int
-
-        self.lib.env_get_bond_u.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_bond_u.restype = ctypes.c_int
-
-        self.lib.env_get_bond_v.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_bond_v.restype = ctypes.c_int
-
-        self.lib.env_get_bond_order.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.env_get_bond_order.restype = ctypes.c_int
-
-        self.lib.env_get_atom_exclusions.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_float)]
-        self.lib.env_get_atom_exclusions.restype = ctypes.c_int
-
+        self._env_ptr = None
         self.owns_ptr = env_ptr is None
+        self._init_lib()
         if env_ptr is not None:
             self._env_ptr = env_ptr
         else:
-            self._env_ptr = self.lib.env_create(ctypes.c_uint(seed))
-
-        # Set target specs
-        if spec_yaml_path is not None:
-            spec_data = SwarmSpecLoader.load_yaml(spec_yaml_path)
-            target_spec = SwarmSpecLoader.derive_target_spec(spec_data)
-
-        if target_spec is not None:
-            self.set_targets(target_spec)
-
+            ptr = self.lib.env_create(ctypes.c_uint(seed))
+            if not ptr:
+                raise RuntimeError("env_create returned NULL")
+            self._env_ptr = ptr
+        self._apply_spec_and_targets(target_spec, spec_yaml_path, spec_path, spec_data)
         if self.owns_ptr:
             self.reset()
 
-    def set_targets(self, targets: Dict[str, float]) -> None:
-        """Sets or updates the TargetSpec struct directly in C memory."""
-        if not hasattr(self, "_env_ptr") or self._env_ptr is None:
-            return
-        self.lib.env_set_targets(
-            self._env_ptr,
-            ctypes.c_float(targets.get("target_elasticity", 0.25)),
-            ctypes.c_float(targets.get("target_tensile", 0.25)),
-            ctypes.c_float(targets.get("target_toughness", 0.25)),
-            ctypes.c_float(targets.get("target_lightweight", 0.25)),
-            ctypes.c_float(targets.get("max_solvation_kcal", -3.0)),
-            ctypes.c_float(targets.get("min_wall_pressure_bar", 15.0)),
-            ctypes.c_float(targets.get("max_molecular_weight", 850.0)),
-            ctypes.c_int(targets.get("min_valency", 2)),
-        )
-
-    def close(self) -> None:
-        """Frees C environment pointer if owned."""
-        if hasattr(self, "_env_ptr") and self._env_ptr:
-            if getattr(self, "owns_ptr", True):
-                self.lib.env_free(self._env_ptr)
-            self._env_ptr = None
-
-    def __del__(self):
-        self.close()
-
     def reset(self) -> Tuple[np.ndarray, Dict[str, Any]]:
         """Resets the environment and returns the initial observation."""
-        self.lib.env_reset(self._env_ptr)
-        obs_ptr = self.lib.env_get_observations(self._env_ptr)
-        mask_ptr = self.lib.env_get_action_mask(self._env_ptr)
+        ptr = self._require_open_ptr()
+        self.lib.env_reset(ptr)
+        obs_ptr = self.lib.env_get_observations(ptr)
+        mask_ptr = self.lib.env_get_action_mask(ptr)
         obs = np.ctypeslib.as_array(obs_ptr, shape=(TOTAL_OBS_SIZE,)).copy()
         mask = np.ctypeslib.as_array(mask_ptr, shape=(TOTAL_ACTION_MASK_SIZE,)).copy()
         return obs, {"action_mask": mask}
 
     def step(self, action: Tuple[int, int] | np.ndarray) -> Tuple[np.ndarray, float, bool, bool, Dict[str, Any]]:
         """Executes a single rigid-body assembly action."""
-        self.lib.env_step(self._env_ptr, float(action[0]), float(action[1]))
+        ptr = self._require_open_ptr()
+        self.lib.env_step(ptr, float(action[0]), float(action[1]))
 
         obs_ptr = self.lib.env_get_observations(self._env_ptr)
         mask_ptr = self.lib.env_get_action_mask(self._env_ptr)
@@ -276,54 +546,61 @@ class CDFTSwarmEnv:
             "pmi_linearity": float(self.lib.env_get_pmi_linearity(self._env_ptr)),
             "wl_hash": int(self.lib.env_get_wl_hash(self._env_ptr)),
             "converged": bool(self.lib.env_get_converged(self._env_ptr)),
+            "r_shear": float(self.lib.env_get_r_shear(self._env_ptr)),
+            "r_cost": float(self.lib.env_get_r_cost(self._env_ptr)),
+            "r_safety": float(self.lib.env_get_r_safety(self._env_ptr)),
+            "r_contact_angle": float(self.lib.env_get_r_contact_angle(self._env_ptr)),
+            "score": float(self.lib.env_get_score(self._env_ptr)),
+            "perf": float(self.lib.env_get_perf(self._env_ptr)),
         }
 
         return obs, reward, terminal, False, info
 
     @property
     def num_ports(self) -> int:
-        return int(self.lib.env_get_num_ports(self._env_ptr))
+        return int(self.lib.env_get_num_ports(self._require_open_ptr()))
 
     @property
     def num_atoms(self) -> int:
-        return int(self.lib.env_get_num_atoms(self._env_ptr))
+        return int(self.lib.env_get_num_atoms(self._require_open_ptr()))
 
     @property
     def num_bonds(self) -> int:
-        return int(self.lib.env_get_num_bonds(self._env_ptr))
+        return int(self.lib.env_get_num_bonds(self._require_open_ptr()))
 
     @property
     def hbd_count(self) -> int:
-        return int(self.lib.env_get_hbd_count(self._env_ptr))
+        return int(self.lib.env_get_hbd_count(self._require_open_ptr()))
 
     @property
     def hba_count(self) -> int:
-        return int(self.lib.env_get_hba_count(self._env_ptr))
+        return int(self.lib.env_get_hba_count(self._require_open_ptr()))
 
     @property
     def rotatable_fraction(self) -> float:
-        return float(self.lib.env_get_rotatable_fraction(self._env_ptr))
+        return float(self.lib.env_get_rotatable_fraction(self._require_open_ptr()))
 
     @property
     def aromatic_density(self) -> float:
-        return float(self.lib.env_get_aromatic_density(self._env_ptr))
+        return float(self.lib.env_get_aromatic_density(self._require_open_ptr()))
 
     @property
     def pmi_linearity(self) -> float:
-        return float(self.lib.env_get_pmi_linearity(self._env_ptr))
+        return float(self.lib.env_get_pmi_linearity(self._require_open_ptr()))
 
     @property
     def molecular_weight(self) -> float:
-        return float(self.lib.env_get_molecular_weight(self._env_ptr))
+        return float(self.lib.env_get_molecular_weight(self._require_open_ptr()))
 
     def get_action_mask(self) -> np.ndarray:
         """Returns the binary action mask indicating allowable ports and fragments."""
-        mask_ptr = self.lib.env_get_action_mask(self._env_ptr)
+        mask_ptr = self.lib.env_get_action_mask(self._require_open_ptr())
         return np.ctypeslib.as_array(mask_ptr, shape=(TOTAL_ACTION_MASK_SIZE,)).copy()
 
     def get_current_rdkit_mol(self) -> Optional[Chem.Mol]:
         """Converts the current C molecular graph into an RDKit 3D molecule."""
-        num_atoms = int(self.lib.env_get_num_atoms(self._env_ptr))
+        ptr = self._require_open_ptr()
+        num_atoms = int(self.lib.env_get_num_atoms(ptr))
         if num_atoms == 0:
             return None
 
@@ -352,7 +629,7 @@ class CDFTSwarmEnv:
         res = mol.GetMol()
         try:
             Chem.SanitizeMol(res, Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_KEKULIZE)
-        except Exception:
+        except (ValueError, RuntimeError):
             pass
 
         conf = Chem.Conformer(num_atoms)
@@ -367,61 +644,65 @@ class CDFTSwarmEnv:
 
     def export_mol2_string(self, mol_name: str = "swarm_candidate") -> str:
         """Exports current pseudo-3D assembled molecule as a standard Tripos .mol2 string."""
-        num_atoms = int(self.lib.env_get_num_atoms(self._env_ptr))
+        from dens_city.utils.materials import ATOMIC_NUMBER_TO_SYMBOL
+        from dens_city.utils.mol2 import format_mol2
+
+        ptr = self._require_open_ptr()
+        num_atoms = int(self.lib.env_get_num_atoms(ptr))
         num_bonds = int(self.lib.env_get_num_bonds(self._env_ptr))
 
-        lines = [
-            "@<TRIPOS>MOLECULE",
-            mol_name,
-            f"{num_atoms:>6}{num_bonds:>6}     1     0     0",
-            "SMALL",
-            "GAFF_CHARGES",
-            "",
-            "CDFT Swarm Candidate",
-            "@<TRIPOS>ATOM",
-        ]
+        mol = self.get_current_rdkit_mol()
+        sybyl_types: Optional[List[str]] = None
+        charges: Optional[List[float]] = None
+        if mol is not None and mol.GetNumAtoms() == num_atoms:
+            try:
+                sybyl_types, charges = assign_sybyl_types_and_gasteiger(mol)
+            except (ValueError, KeyError, RuntimeError, AttributeError):
+                pass
 
-        z_to_sym = {1: "H", 6: "C", 7: "N", 8: "O", 9: "F", 14: "Si", 16: "S", 17: "Cl", 35: "Br"}
+        atoms = []
         for i in range(num_atoms):
             z = int(self.lib.env_get_atom_z(self._env_ptr, i))
             is_arom = bool(self.lib.env_get_atom_is_aromatic(self._env_ptr, i))
-            sym = z_to_sym.get(z, "C")
-            s_name = f"{sym}{i + 1}"
-            if z == 6:
-                at_type = "C.ar" if is_arom else "C.3"
-            elif z == 7:
-                at_type = "N.ar" if is_arom else "N.3"
-            elif z == 8:
-                at_type = "O.3"
-            elif z == 16:
-                at_type = "S.3"
-            else:
-                at_type = sym
-            px = float(self.lib.env_get_atom_pos_x(self._env_ptr, i))
-            py = float(self.lib.env_get_atom_pos_y(self._env_ptr, i))
-            pz = float(self.lib.env_get_atom_pos_z(self._env_ptr, i))
-            charge = float(self.lib.env_get_atom_charge(self._env_ptr, i))
-            lines.append(
-                f"{i + 1:>7} {s_name:<6} {px:>12.4f} {py:>10.4f} {pz:>10.4f} {at_type:<8} 1 MOL {charge:>12.6f}"
+            sym = ATOMIC_NUMBER_TO_SYMBOL.get(z, "C")
+            at_type = (
+                sybyl_types[i]
+                if sybyl_types is not None and i < len(sybyl_types)
+                else get_sybyl_atom_type(z, is_aromatic=is_arom, symbol=sym)
+            )
+            charge = (
+                charges[i]
+                if charges is not None and i < len(charges)
+                else float(self.lib.env_get_atom_charge(self._env_ptr, i))
+            )
+            atoms.append(
+                (
+                    f"{sym}{i + 1}",
+                    float(self.lib.env_get_atom_pos_x(self._env_ptr, i)),
+                    float(self.lib.env_get_atom_pos_y(self._env_ptr, i)),
+                    float(self.lib.env_get_atom_pos_z(self._env_ptr, i)),
+                    at_type,
+                    charge,
+                )
             )
 
-        lines.append("@<TRIPOS>BOND")
-        for b in range(num_bonds):
-            u = int(self.lib.env_get_bond_u(self._env_ptr, b))
-            v = int(self.lib.env_get_bond_v(self._env_ptr, b))
-            b_order = int(self.lib.env_get_bond_order(self._env_ptr, b))
-            b_str = "ar" if b_order == 4 else str(b_order)
-            lines.append(f"{b + 1:>6} {u + 1:>6} {v + 1:>6} {b_str:<4}")
-
-        lines.append("@<TRIPOS>SUBSTRUCTURE\n     1 MOL         1 TEMP              0 ****  ****    0 ROOT\n")
-        return "\n".join(lines)
+        bonds = [
+            (
+                int(self.lib.env_get_bond_u(self._env_ptr, b)) + 1,
+                int(self.lib.env_get_bond_v(self._env_ptr, b)) + 1,
+                "ar" if (bo := int(self.lib.env_get_bond_order(self._env_ptr, b))) == 4 else str(bo),
+            )
+            for b in range(num_bonds)
+        ]
+        return format_mol2(mol_name, atoms, bonds, "CDFT Swarm Candidate")
 
     def get_raw_atom_arrays(self) -> Dict[str, Any]:
         """
         Extracts raw physical parameter arrays directly from C environment memory
         without intermediate file parsing.
         """
-        num_atoms = int(self.lib.env_get_num_atoms(self._env_ptr))
+        ptr = self._require_open_ptr()
+        num_atoms = int(self.lib.env_get_num_atoms(ptr))
         num_bonds = int(self.lib.env_get_num_bonds(self._env_ptr))
         if num_atoms == 0:
             return {
@@ -482,16 +763,67 @@ class CDFTSwarmEnv:
         }
 
 
-class VectorizedSwarmEnv:
+class VectorizedSwarmEnv(_BaseSwarmEnv):
     """
     High-performance C-native multi-environment batch pool utilizing OpenMP parallelism.
     Maintains zero-copy PyTorch tensor buffers mapped directly onto 64-byte aligned C memory.
     """
 
+    _ptr_attr = "_vec_ptr"
+    _c_prefix = "vec_swarm_"
+    _CTYPE_SPECS = (
+        ([ctypes.c_int, ctypes.c_uint], ctypes.c_void_p, ("vec_swarm_create",)),
+        (_TARGET_ARGTYPES, None, ("vec_swarm_set_targets",)),
+        ([ctypes.c_void_p], ctypes.c_int, ("vec_swarm_clear_fragments",)),
+        (_FRAGMENT_ARGTYPES, ctypes.c_int, ("vec_swarm_register_fragment",)),
+        ([ctypes.c_void_p], None, ("vec_swarm_reset", "vec_swarm_step", "vec_swarm_free")),
+        (
+            [ctypes.c_void_p],
+            ctypes.c_void_p,
+            (
+                "vec_swarm_get_obs",
+                "vec_swarm_get_actions",
+                "vec_swarm_get_rewards",
+                "vec_swarm_get_terminals",
+                "vec_swarm_get_action_masks",
+                "vec_swarm_get_p_walls",
+                "vec_swarm_get_contact_ratios",
+                "vec_swarm_get_omega_solvs",
+                "vec_swarm_get_molecular_weights",
+                "vec_swarm_get_rotatable_fractions",
+                "vec_swarm_get_pmi_linearities",
+                "vec_swarm_get_sa_scores",
+                "vec_swarm_get_r_sa_penalties",
+                "vec_swarm_get_converged",
+                "vec_swarm_get_wl_hashes",
+            ),
+        ),
+        ([ctypes.c_void_p, ctypes.c_int], ctypes.c_void_p, ("vec_swarm_get_env_ptr",)),
+    )
+    _VEC_BUFFER_SPECS = (
+        ("_c_obs", "get_obs", ctypes.c_float, TOTAL_OBS_SIZE),
+        ("_c_act", "get_actions", ctypes.c_float, 2),
+        ("_c_rew", "get_rewards", ctypes.c_float, 1),
+        ("_c_term", "get_terminals", ctypes.c_uint8, 1),
+        ("_c_mask", "get_action_masks", ctypes.c_uint8, TOTAL_ACTION_MASK_SIZE),
+        ("_c_pwall", "get_p_walls", ctypes.c_float, 1),
+        ("_c_cratio", "get_contact_ratios", ctypes.c_float, 1),
+        ("_c_solv", "get_omega_solvs", ctypes.c_float, 1),
+        ("_c_mw", "get_molecular_weights", ctypes.c_float, 1),
+        ("_c_rot", "get_rotatable_fractions", ctypes.c_float, 1),
+        ("_c_pmi", "get_pmi_linearities", ctypes.c_float, 1),
+        ("_c_sa", "get_sa_scores", ctypes.c_float, 1),
+        ("_c_rsa", "get_r_sa_penalties", ctypes.c_float, 1),
+        ("_c_conv", "get_converged", ctypes.c_int, 1),
+        ("_c_wl", "get_wl_hashes", ctypes.c_uint64, 1),
+    )
+
     def __init__(
         self,
         num_envs: int = 16,
         spec_yaml_path: Optional[str | Path] = None,
+        spec_path: Optional[str | Path] = None,
+        spec_data: Optional[Dict[str, Any]] = None,
         target_spec: Optional[Dict[str, float]] = None,
         seed: int = 42,
     ):
@@ -502,120 +834,29 @@ class VectorizedSwarmEnv:
         self.envs: List[CDFTSwarmEnv] = []
         self._vec_ptr = None
 
-        self.lib_path = ensure_shared_library()
-        self.lib = ctypes.CDLL(str(self.lib_path))
+        self._init_lib()
+        vec_ptr = self.lib.vec_swarm_create(num_envs, ctypes.c_uint(seed))
+        if not vec_ptr:
+            raise RuntimeError("vec_swarm_create returned NULL")
+        self._vec_ptr = vec_ptr
+        self._bind_vec_tensors(num_envs)
+        envs: List[CDFTSwarmEnv] = []
+        for i in range(num_envs):
+            e_ptr = self.lib.vec_swarm_get_env_ptr(self._vec_ptr, i)
+            if not e_ptr:
+                raise RuntimeError(f"vec_swarm_get_env_ptr returned NULL for index {i}")
+            envs.append(CDFTSwarmEnv(env_ptr=e_ptr, owns_ptr=False, seed=seed + i * 1000))
+        self.envs = envs
+        self._apply_spec_and_targets(target_spec, spec_yaml_path, spec_path, spec_data)
 
-        # Setup ctypes signatures for batch engine
-        self.lib.vec_swarm_create.argtypes = [ctypes.c_int, ctypes.c_uint]
-        self.lib.vec_swarm_create.restype = ctypes.c_void_p
+    def _bind_vec_tensors(self, num_envs: int) -> None:
+        import torch
 
-        self.lib.vec_swarm_set_targets.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_float,
-            ctypes.c_int,
-            ctypes.c_float,
-            ctypes.c_float,
-        ]
-        self.lib.vec_swarm_set_targets.restype = None
-
-        self.lib.vec_swarm_reset.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_reset.restype = None
-
-        self.lib.vec_swarm_step.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_step.restype = None
-
-        self.lib.vec_swarm_free.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_free.restype = None
-
-        self.lib.vec_swarm_get_obs.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_obs.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_actions.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_actions.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_rewards.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_rewards.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_terminals.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_terminals.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_action_masks.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_action_masks.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_p_walls.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_p_walls.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_contact_ratios.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_contact_ratios.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_omega_solvs.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_omega_solvs.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_molecular_weights.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_molecular_weights.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_rotatable_fractions.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_rotatable_fractions.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_pmi_linearities.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_pmi_linearities.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_sa_scores.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_sa_scores.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_r_sa_penalties.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_r_sa_penalties.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_converged.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_converged.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_wl_hashes.argtypes = [ctypes.c_void_p]
-        self.lib.vec_swarm_get_wl_hashes.restype = ctypes.c_void_p
-
-        self.lib.vec_swarm_get_env_ptr.argtypes = [ctypes.c_void_p, ctypes.c_int]
-        self.lib.vec_swarm_get_env_ptr.restype = ctypes.c_void_p
-
-        # Allocate C vectorized pool
-        self._vec_ptr = self.lib.vec_swarm_create(num_envs, ctypes.c_uint(seed))
-
-        # Memory mapping
-        obs_addr = self.lib.vec_swarm_get_obs(self._vec_ptr)
-        act_addr = self.lib.vec_swarm_get_actions(self._vec_ptr)
-        rew_addr = self.lib.vec_swarm_get_rewards(self._vec_ptr)
-        term_addr = self.lib.vec_swarm_get_terminals(self._vec_ptr)
-        mask_addr = self.lib.vec_swarm_get_action_masks(self._vec_ptr)
-        pwall_addr = self.lib.vec_swarm_get_p_walls(self._vec_ptr)
-        cratio_addr = self.lib.vec_swarm_get_contact_ratios(self._vec_ptr)
-        solv_addr = self.lib.vec_swarm_get_omega_solvs(self._vec_ptr)
-        mw_addr = self.lib.vec_swarm_get_molecular_weights(self._vec_ptr)
-        rot_addr = self.lib.vec_swarm_get_rotatable_fractions(self._vec_ptr)
-        pmi_addr = self.lib.vec_swarm_get_pmi_linearities(self._vec_ptr)
-        sa_addr = self.lib.vec_swarm_get_sa_scores(self._vec_ptr)
-        rsa_addr = self.lib.vec_swarm_get_r_sa_penalties(self._vec_ptr)
-        conv_addr = self.lib.vec_swarm_get_converged(self._vec_ptr)
-        wl_addr = self.lib.vec_swarm_get_wl_hashes(self._vec_ptr)
-
-        self._c_obs = (ctypes.c_float * (num_envs * TOTAL_OBS_SIZE)).from_address(obs_addr)
-        self._c_act = (ctypes.c_float * (num_envs * 2)).from_address(act_addr)
-        self._c_rew = (ctypes.c_float * num_envs).from_address(rew_addr)
-        self._c_term = (ctypes.c_uint8 * num_envs).from_address(term_addr)
-        self._c_mask = (ctypes.c_uint8 * (num_envs * TOTAL_ACTION_MASK_SIZE)).from_address(mask_addr)
-        self._c_pwall = (ctypes.c_float * num_envs).from_address(pwall_addr)
-        self._c_cratio = (ctypes.c_float * num_envs).from_address(cratio_addr)
-        self._c_solv = (ctypes.c_float * num_envs).from_address(solv_addr)
-        self._c_mw = (ctypes.c_float * num_envs).from_address(mw_addr)
-        self._c_rot = (ctypes.c_float * num_envs).from_address(rot_addr)
-        self._c_pmi = (ctypes.c_float * num_envs).from_address(pmi_addr)
-        self._c_sa = (ctypes.c_float * num_envs).from_address(sa_addr)
-        self._c_rsa = (ctypes.c_float * num_envs).from_address(rsa_addr)
-        self._c_conv = (ctypes.c_int * num_envs).from_address(conv_addr)
-        self._c_wl = (ctypes.c_uint64 * num_envs).from_address(wl_addr)
+        for attr_name, fn_suffix, c_type, mul in self._VEC_BUFFER_SPECS:
+            addr = self._c_fn(fn_suffix)(self._vec_ptr)
+            if not addr:
+                raise RuntimeError(f"{self._c_prefix}{fn_suffix} returned NULL")
+            setattr(self, attr_name, (c_type * (num_envs * mul)).from_address(addr))
 
         self.obs_tensor = torch.frombuffer(self._c_obs, dtype=torch.float32).reshape(num_envs, TOTAL_OBS_SIZE)
         self.actions_tensor = torch.frombuffer(self._c_act, dtype=torch.float32).reshape(num_envs, 2)
@@ -623,53 +864,25 @@ class VectorizedSwarmEnv:
         self.terminals_tensor = torch.frombuffer(self._c_term, dtype=torch.uint8)
         self.masks_tensor = torch.frombuffer(self._c_mask, dtype=torch.uint8).reshape(num_envs, TOTAL_ACTION_MASK_SIZE)
 
-        # Build list of CDFTSwarmEnv wrappers pointing to the internal C pointers
-        self.envs: List[CDFTSwarmEnv] = []
-        for i in range(num_envs):
-            e_ptr = self.lib.vec_swarm_get_env_ptr(self._vec_ptr, i)
-            env = CDFTSwarmEnv(env_ptr=e_ptr, owns_ptr=False, seed=seed + i * 1000)
-            self.envs.append(env)
-
-        if spec_yaml_path is not None:
-            spec_data = SwarmSpecLoader.load_yaml(spec_yaml_path)
-            target_spec = SwarmSpecLoader.derive_target_spec(spec_data)
-
-        if target_spec is not None:
-            self.set_targets(target_spec)
-
-    def set_targets(self, targets: Dict[str, float]) -> None:
-        """Directly broadcasts updated target parameters into C TargetSpec memory of all environments."""
-        if not hasattr(self, "_vec_ptr") or not self._vec_ptr:
-            return
-        self.lib.vec_swarm_set_targets(
-            self._vec_ptr,
-            ctypes.c_float(targets.get("target_elasticity", 0.25)),
-            ctypes.c_float(targets.get("target_tensile", 0.25)),
-            ctypes.c_float(targets.get("target_toughness", 0.25)),
-            ctypes.c_float(targets.get("target_lightweight", 0.25)),
-            ctypes.c_float(targets.get("max_solvation_kcal", -3.0)),
-            ctypes.c_float(targets.get("min_wall_pressure_bar", 15.0)),
-            ctypes.c_float(targets.get("max_molecular_weight", 850.0)),
-            ctypes.c_int(int(targets.get("min_valency", 2))),
-            ctypes.c_float(targets.get("sa_threshold", 4.5)),
-            ctypes.c_float(targets.get("sa_penalty_slope", 2.0)),
-        )
-
     def reset(self) -> Tuple[torch.Tensor, torch.Tensor]:
         """Resets all parallel environments in pure C with OpenMP."""
-        self.lib.vec_swarm_reset(self._vec_ptr)
+        ptr = self._require_open_ptr()
+        self.lib.vec_swarm_reset(ptr)
         return self.obs_tensor.clone(), self.masks_tensor.float().clone()
 
     def step(
         self, actions: torch.Tensor | np.ndarray
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, List[Optional[Dict[str, Any]]]]:
         """Executes a vectorized parallel step across all N environments in pure C OpenMP."""
+        import torch
+
+        ptr = self._require_open_ptr()
         if isinstance(actions, torch.Tensor):
             self.actions_tensor.copy_(actions.float())
         else:
             self.actions_tensor.copy_(torch.from_numpy(np.asarray(actions, dtype=np.float32)))
 
-        self.lib.vec_swarm_step(self._vec_ptr)
+        self.lib.vec_swarm_step(ptr)
 
         terminals = self.terminals_tensor.float()
 
@@ -702,14 +915,16 @@ class VectorizedSwarmEnv:
 
     def export_best_candidate_mol2(self, env_idx: int, mol_name: str = "candidate") -> str:
         """Exports Tripos .mol2 string of current molecule in environment env_idx."""
+        self._require_open_ptr()
         return self.envs[env_idx].export_mol2_string(mol_name)
 
     def close(self) -> None:
-        """Frees all C environment resources."""
-        if hasattr(self, "_vec_ptr") and self._vec_ptr:
-            self.lib.vec_swarm_free(self._vec_ptr)
-            self._vec_ptr = None
+        """Invalidates child wrappers, releases tensor views, and frees C resources."""
+        for sub in self.envs:
+            sub._env_ptr = None
         self.envs.clear()
-
-    def __del__(self):
-        self.close()
+        for attr in ("obs_tensor", "actions_tensor", "rewards_tensor", "terminals_tensor", "masks_tensor"):
+            setattr(self, attr, None)
+        for attr_name, *_ in self._VEC_BUFFER_SPECS:
+            setattr(self, attr_name, None)
+        super().close()

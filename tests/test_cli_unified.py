@@ -21,7 +21,7 @@ pytestmark = pytest.mark.gpu
 
 from dens_city.boltzmann.energy import MicroscopicEnergy
 from dens_city.ui.cli import discover_materials, main, parse_materials_arg
-from dens_city.utils.materials import MaterialLoader
+from dens_city.utils.mol2 import MaterialLoader
 
 
 def test_parse_materials_arg():
@@ -57,9 +57,9 @@ def test_fixed_128_site_padding_and_zeroed_parameters():
     assert energy_fn.n_particles == 128
     assert energy_fn.n_real_particles == 3
 
-    sigmas = energy_fn.sigmas.numpy()
-    epsilons = energy_fn.epsilons.numpy()
-    charges = energy_fn.charges.numpy()
+    sigmas = energy_fn.sigmas.numpy().reshape(-1)
+    epsilons = energy_fn.epsilons.numpy().reshape(-1)
+    charges = energy_fn.charges.numpy().reshape(-1)
 
     # Water real sites: Oxygen has LJ sigma, Hydrogens have electrostatic charges
     assert sigmas[0] > 0.0
@@ -71,7 +71,7 @@ def test_fixed_128_site_padding_and_zeroed_parameters():
     assert np.all(charges[3:] == 0.0)
 
     # Real atom mask
-    is_real = energy_fn.is_real_atom.numpy()
+    is_real = energy_fn.is_real_atom.numpy().reshape(-1)
     assert np.sum(is_real) == 3
     assert np.all(is_real[:3] == 1.0)
     assert np.all(is_real[3:] == 0.0)
@@ -82,7 +82,7 @@ def test_fixed_128_site_padding_and_zeroed_parameters():
     b_energy_fn = MicroscopicEnergy(material=benzene, box_size=(30.0, 30.0, 40.0), pad_to_128=True)
     assert b_energy_fn.n_particles == 128
     assert b_energy_fn.n_real_particles == 12
-    b_sigmas = b_energy_fn.sigmas.numpy()
+    b_sigmas = b_energy_fn.sigmas.numpy().reshape(-1)
     assert np.all(b_sigmas[:12] > 0.0)
     assert np.all(b_sigmas[12:] == 0.0)
 

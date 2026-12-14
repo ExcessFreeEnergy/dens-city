@@ -6,45 +6,21 @@ streaming real-time telemetry and 3D atomic coordinates to the Raylib UI via Zer
 
 from __future__ import annotations
 
-import contextlib
 import json
 import math
-import os
 import queue
-import sqlite3
 import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
-import tinygrad.helpers
 import zmq
 
 from dens_city.boltzmann import BoltzmannGenerator, CompositeFlow, MicroscopicEnergy
 from dens_city.cdft import TinyCDFT
+from dens_city.runtime_helpers import close_gpu_worker_sqlite, init_gpu_worker_sqlite
 from dens_city.utils.materials import Material
-
-# Ensure tinygrad SQLite compiler cache is multi-thread safe for background worker threads
-_orig_db_conn = tinygrad.helpers.db_connection
-
-
-def _safe_db_connection():
-    if tinygrad.helpers._db_connection is None:
-        cachedb = getattr(tinygrad.helpers, "CACHEDB", "")
-        if cachedb:
-            os.makedirs(cachedb.rsplit(os.sep, 1)[0], exist_ok=True)
-            tinygrad.helpers._db_connection = sqlite3.connect(
-                cachedb, timeout=60, isolation_level="IMMEDIATE", check_same_thread=False
-            )
-            with contextlib.suppress(sqlite3.OperationalError):
-                tinygrad.helpers._db_connection.execute("PRAGMA journal_mode=WAL").fetchone()
-        else:
-            return _orig_db_conn()
-    return tinygrad.helpers._db_connection
-
-
-tinygrad.helpers.db_connection = _safe_db_connection
 
 
 @dataclass
@@ -431,6 +407,7 @@ class CDFTBGWorker:
         self._emit("STATE_CHANGE", {"state": "RUNNING_CDFT"})
 
         def _worker_cdft():
+            init_gpu_worker_sqlite()
             try:
                 if self.cdft_solver is None:
                     self._init_cdft()
@@ -467,6 +444,7 @@ class CDFTBGWorker:
             except Exception as e:
                 self._emit("ERROR", {"error": str(e)})
             finally:
+                close_gpu_worker_sqlite()
                 self.is_running = False
 
         self.thread = threading.Thread(target=_worker_cdft, daemon=True)
@@ -482,6 +460,7 @@ class CDFTBGWorker:
         self._emit("STATE_CHANGE", {"state": "RUNNING_BG"})
 
         def _worker_bg():
+            init_gpu_worker_sqlite()
             try:
                 mat = self.material
                 n_sites = len(mat.sites)
@@ -586,6 +565,7 @@ class CDFTBGWorker:
             except Exception as e:
                 self._emit("ERROR", {"error": str(e)})
             finally:
+                close_gpu_worker_sqlite()
                 self.is_running = False
 
         self.thread = threading.Thread(target=_worker_bg, daemon=True)

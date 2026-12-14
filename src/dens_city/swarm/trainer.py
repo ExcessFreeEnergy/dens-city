@@ -16,19 +16,6 @@ from dens_city.swarm.env import VectorizedSwarmEnv
 from dens_city.swarm.policy import MolecularSwarmPolicy
 
 
-def _compute_sa_score_static(smi: str) -> float:
-    """Computes RDKit SA score on canonical SMILES safely."""
-    if not smi:
-        return 1.0
-    try:
-        mol = Chem.MolFromSmiles(smi)
-        if mol is None:
-            return 1.0
-        return float(sascorer.calculateScore(mol))
-    except Exception:
-        return 1.0
-
-
 class SwarmCurriculumManager:
     """
     Progressive 3-Stage Metric-Driven Curriculum Manager for Molecular Swarm Training.
@@ -228,9 +215,14 @@ class SwarmPuffeRLTrainer:
         if self.checkpoint_dir:
             self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
+        self.obs_size = getattr(vec_env, "obs_size", 152)
+        self.action_mask_size = getattr(vec_env, "action_mask_size", 65)
+
         # Rollout Storage Buffers
-        self.obs_buf = torch.zeros((horizon, self.num_envs, 88), dtype=torch.float32, device=self.device)
-        self.mask_buf = torch.zeros((horizon, self.num_envs, 29), dtype=torch.float32, device=self.device)
+        self.obs_buf = torch.zeros((horizon, self.num_envs, self.obs_size), dtype=torch.float32, device=self.device)
+        self.mask_buf = torch.zeros(
+            (horizon, self.num_envs, self.action_mask_size), dtype=torch.float32, device=self.device
+        )
         self.actions_buf = torch.zeros((horizon, self.num_envs, 2), dtype=torch.long, device=self.device)
         self.logprobs_buf = torch.zeros((horizon, self.num_envs), dtype=torch.float32, device=self.device)
         self.rewards_buf = torch.zeros((horizon, self.num_envs), dtype=torch.float32, device=self.device)
@@ -449,8 +441,8 @@ class SwarmPuffeRLTrainer:
             returns = advantages + self.values_buf
 
         # 5. Flatten Mini-batches for PPO update
-        b_obs = self.obs_buf.reshape(-1, 88)
-        b_masks = self.mask_buf.reshape(-1, 29)
+        b_obs = self.obs_buf.reshape(-1, self.obs_size)
+        b_masks = self.mask_buf.reshape(-1, self.action_mask_size)
         b_actions = self.actions_buf.reshape(-1, 2)
         b_logprobs = self.logprobs_buf.reshape(-1)
         b_advantages = advantages.reshape(-1)
@@ -661,7 +653,7 @@ def train_swarm_policy(
     )
 
     policy = MolecularSwarmPolicy(
-        obs_size=88,
+        obs_size=getattr(vec_env, "obs_size", 152),
         hidden_size=hidden_size,
         recurrent=recurrent,
     )
