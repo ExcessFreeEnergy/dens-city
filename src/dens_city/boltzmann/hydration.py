@@ -1,5 +1,7 @@
 """
-Checkpoint discovery and dataset hydration helpers for EGNN / KRR models.
+Checkpoint discovery and dataset hydration helpers for pure quantum-charge EGNN models.
+
+All KRR empirical residual checkpoints have been permanently removed.
 """
 
 from __future__ import annotations
@@ -15,12 +17,7 @@ from dens_city.utils.benchmark_dataset import find_repo_root, resolve_external_r
 _logger = logging.getLogger(__name__)
 
 DEFAULT_CHECKPOINT_NAME = "egnn_charges_trained.npz"
-_HYDRATION_FILES = (
-    DEFAULT_CHECKPOINT_NAME,
-    "krr_residual_weights.npz",
-    "krr_residual_weights_recalibrated.npz",
-    "krr_residual_weights_universal.npz",
-)
+_HYDRATION_FILES = (DEFAULT_CHECKPOINT_NAME,)
 
 
 def _pkg_checkpoints_dir() -> Path:
@@ -28,7 +25,7 @@ def _pkg_checkpoints_dir() -> Path:
 
 
 def checkpoint_dirs(repo_root: Optional[Path] = None) -> List[Path]:
-    """Returns ordered candidate directories for trained EGNN/KRR checkpoints."""
+    """Returns ordered candidate directories for trained EGNN quantum-charge checkpoints."""
     roots = resolve_external_roots(repo_root or find_repo_root())
     dirs: List[Path] = []
     if repo_root is None:
@@ -53,8 +50,8 @@ def find_default_egnn_checkpoint(repo_root: Optional[Path] = None) -> Optional[P
 
 def ensure_egnn_checkpoint_and_data(repo_root: Optional[Path] = None) -> Path:
     """
-    Ensures FreeSolv GAFF files, test_data .mol2 structures, and EGNN/KRR trained
-    checkpoints exist, hydrating from existing sources, external submodules, or retraining.
+    Ensures FreeSolv GAFF files, test_data .mol2 structures, and the pure quantum-charge
+    EGNN checkpoint exist, hydrating from existing sources or retraining on AM1-BCC charges.
     """
     root = repo_root or find_repo_root()
     data_dir = root / "data"
@@ -64,7 +61,6 @@ def ensure_egnn_checkpoint_and_data(repo_root: Optional[Path] = None) -> Path:
         try:
             checkpoints_dir = data_dir / "checkpoints"
             ckpt_path = checkpoints_dir / DEFAULT_CHECKPOINT_NAME
-            krr_ckpt = checkpoints_dir / "krr_residual_weights.npz"
             src_dirs = list(dict.fromkeys([checkpoints_dir, *checkpoint_dirs(repo_root)]))
 
             fallback_ckpt: Optional[Path] = None
@@ -85,9 +81,9 @@ def ensure_egnn_checkpoint_and_data(repo_root: Optional[Path] = None) -> Path:
 
             test_data_dir = data_dir / "test_data"
             has_test_data = (test_data_dir / ".hydrated.ok").exists()
-            if ckpt_path.exists() and krr_ckpt.exists() and has_test_data:
+            if ckpt_path.exists() and has_test_data:
                 return ckpt_path
-            if fallback_ckpt is not None and fallback_ckpt.exists() and krr_ckpt.exists() and has_test_data:
+            if fallback_ckpt is not None and fallback_ckpt.exists() and has_test_data:
                 return fallback_ckpt
 
             checkpoints_dir.mkdir(parents=True, exist_ok=True)
@@ -105,43 +101,23 @@ def ensure_egnn_checkpoint_and_data(repo_root: Optional[Path] = None) -> Path:
                 except OSError as exc:
                     _logger.warning("Failed to populate %s: %s", test_data_dir, exc)
 
-            if not ckpt_path.exists() or not krr_ckpt.exists():
-                from dens_city.boltzmann.egnn import EGNNForceField
-                from dens_city.training import (
-                    ChargeTrainingConfig,
-                    QuantumChargeTrainer,
-                    recalibrate_universal_krr,
-                )
+            if not ckpt_path.exists():
+                from dens_city.training import ChargeTrainingConfig, QuantumChargeTrainer
                 from dens_city.utils.benchmark_dataset import resolve_freesolv_db
 
-                egnn_ff = None
-                trained_egnn = False
+                db_pickle = resolve_freesolv_db(root)
+                cfg = ChargeTrainingConfig(
+                    epochs=1,
+                    lr_head=1e-3,
+                    batch_size=32,
+                    weights_out=str(ckpt_path),
+                    mol2_dir=str(mol2_gaff_dir),
+                    database_path=str(db_pickle),
+                )
+                trainer = QuantumChargeTrainer(config=cfg)
+                trainer.train()
                 if not ckpt_path.exists():
-                    db_pickle = resolve_freesolv_db(root)
-                    cfg = ChargeTrainingConfig(
-                        epochs=1,
-                        lr_head=1e-3,
-                        batch_size=32,
-                        weights_out=str(ckpt_path),
-                        mol2_dir=str(mol2_gaff_dir),
-                        database_path=str(db_pickle),
-                    )
-                    trainer = QuantumChargeTrainer(config=cfg)
-                    trainer.train()
-                    egnn_ff = trainer.ff
-                    if not ckpt_path.exists():
-                        egnn_ff.save_weights(str(ckpt_path))
-                    trained_egnn = True
-
-                if trained_egnn or not krr_ckpt.exists():
-                    if trained_egnn and krr_ckpt.exists():
-                        krr_ckpt.unlink()
-                    if egnn_ff is None:
-                        egnn_ff = EGNNForceField(weights_path=ckpt_path, load_default_weights=False)
-                    try:
-                        recalibrate_universal_krr(save_path=str(krr_ckpt), egnn=egnn_ff, verbose=False)
-                    except Exception as exc:
-                        _logger.warning("KRR recalibration failed during hydration: %s", exc)
+                    trainer.ff.save_weights(str(ckpt_path))
 
             return ckpt_path
         finally:

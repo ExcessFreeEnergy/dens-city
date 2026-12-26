@@ -90,25 +90,73 @@ static inline void derive_fluid_parameters_from_graph(const MolecularGraph* grap
         params->sigma_eff = graph->atoms[0].sigma;
         params->epsilon_k_eff = graph->atoms[0].epsilon_k;
     } else {
-        // Volume-equivalent hard-sphere diameter: sigma_eff = ( sum sigma_i^3 )^(1/3)
-        float sig3_sum = 0.0f;
+        // Overlap-subtracted 3D union-of-spheres volume via Gauss's Divergence Theorem (P=12 Fibonacci lattice)
+        // Eliminates both non-overlapping sphere inflation and O(N) dispersion well-depth explosion.
+        static const float FIB12[12][3] = {
+            { 0.2763932f,  0.8506508f,  0.4472136f},
+            {-0.7236068f,  0.5257311f,  0.4472136f},
+            {-0.7236068f, -0.5257311f,  0.4472136f},
+            { 0.2763932f, -0.8506508f,  0.4472136f},
+            { 0.8944272f,  0.0000000f,  0.4472136f},
+            { 0.7236068f,  0.5257311f, -0.4472136f},
+            {-0.2763932f,  0.8506508f, -0.4472136f},
+            {-0.8944272f,  0.0000000f, -0.4472136f},
+            {-0.2763932f, -0.8506508f, -0.4472136f},
+            { 0.7236068f, -0.5257311f, -0.4472136f},
+            { 0.0000000f,  0.0000000f,  1.0000000f},
+            { 0.0000000f,  0.0000000f, -1.0000000f}
+        };
+        float cx = 0.0f, cy = 0.0f, cz = 0.0f;
+        float r_max = 0.5f;
         for (int i = 0; i < n_atoms; i++) {
-            float s = graph->atoms[i].sigma;
-            if (s > 0.0f) sig3_sum += (s * s * s);
+            cx += graph->atoms[i].pos.x;
+            cy += graph->atoms[i].pos.y;
+            cz += graph->atoms[i].pos.z;
+            float ri = 0.5f * graph->atoms[i].sigma;
+            if (ri > r_max) r_max = ri;
         }
-        params->sigma_eff = (sig3_sum > 0.0f) ? cbrtf(sig3_sum) : 3.40f;
+        cx /= (float)n_atoms; cy /= (float)n_atoms; cz /= (float)n_atoms;
 
-        // Exact WCA dispersion matching: eps_eff * sigma_eff^3 = sum_i sum_j sqrt(eps_i * eps_j) * ((sig_i + sig_j)/2)^3
-        float att_vol_sum = 0.0f;
+        float vol = 0.0f, total_area = 0.0f, eps_area_sum = 0.0f;
         for (int i = 0; i < n_atoms; i++) {
-            for (int j = 0; j < n_atoms; j++) {
-                float eps_ij = sqrtf(fmaxf(0.0f, graph->atoms[i].epsilon_k * graph->atoms[j].epsilon_k));
-                float sig_ij = 0.5f * (graph->atoms[i].sigma + graph->atoms[j].sigma);
-                att_vol_sum += eps_ij * (sig_ij * sig_ij * sig_ij);
+            float ri = 0.5f * fmaxf(0.1f, graph->atoms[i].sigma);
+            float aw = (4.0f * (float)M_PI * ri * ri) / 12.0f;
+            float ai = 0.0f;
+            for (int p = 0; p < 12; p++) {
+                float sx = graph->atoms[i].pos.x + ri * FIB12[p][0];
+                float sy = graph->atoms[i].pos.y + ri * FIB12[p][1];
+                float sz = graph->atoms[i].pos.z + ri * FIB12[p][2];
+                float exp_p = 1.0f;
+                for (int j = 0; j < n_atoms; j++) {
+                    if (j == i) continue;
+                    float dx = sx - graph->atoms[j].pos.x;
+                    float dy = sy - graph->atoms[j].pos.y;
+                    float dz = sz - graph->atoms[j].pos.z;
+                    float rj = 0.5f * fmaxf(0.1f, graph->atoms[j].sigma);
+                    float d = sqrtf(dx * dx + dy * dy + dz * dz + 1e-10f);
+                    float occ = 0.5f * (1.0f + tanhf((d - rj) / 0.10f));
+                    exp_p *= occ;
+                    if (exp_p < 1e-4f) { exp_p = 0.0f; break; }
+                }
+                if (exp_p > 0.0f) {
+                    float da = aw * exp_p;
+                    ai += da;
+                    float rdot = (sx - cx) * FIB12[p][0] + (sy - cy) * FIB12[p][1] + (sz - cz) * FIB12[p][2];
+                    vol += (1.0f / 3.0f) * da * rdot;
+                }
             }
+            total_area += ai;
+            eps_area_sum += ai * fmaxf(0.0f, graph->atoms[i].epsilon_k);
         }
-        float sig_eff3 = params->sigma_eff * params->sigma_eff * params->sigma_eff;
-        params->epsilon_k_eff = (sig_eff3 > 0.0f) ? (att_vol_sum / sig_eff3) : 120.0f;
+        float v_min = (4.0f / 3.0f) * (float)M_PI * r_max * r_max * r_max;
+        if (vol < v_min) vol = v_min;
+        params->sigma_eff = cbrtf(6.0f * vol / (float)M_PI);
+        if (total_area > 1e-5f && params->sigma_eff > 0.0f) {
+            float sphericity = sqrtf(fminf(4.0f, fmaxf(1.0f, total_area / ((float)M_PI * params->sigma_eff * params->sigma_eff))));
+            params->epsilon_k_eff = (eps_area_sum / total_area) * sphericity;
+        } else {
+            params->epsilon_k_eff = 120.0f;
+        }
     }
 
     params->temperature_k = 300.0f;

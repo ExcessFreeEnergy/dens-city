@@ -334,14 +334,6 @@ def generate_test_data(
             print(f"Warning: Solvatum extraction encountered issue: {exc}", file=sys.stderr)
 
     generate_forcefield_database(target_dir)
-    for src_solv in (
-        Path(__file__).resolve().parent.parent / "data" / "solvent_database.json",
-        root / "data" / "solvent_database.json",
-    ):
-        if src_solv.exists():
-            if not (dst := target_dir / "solvent_database.json").exists():
-                atomic_copy_file(src_solv, dst)
-            break
     if populate_entire_freesolv:
         atomic_write_text(target_dir / ".hydrated.ok", "ok\n")
     return target_dir

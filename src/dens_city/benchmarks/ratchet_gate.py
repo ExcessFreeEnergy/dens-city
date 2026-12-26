@@ -101,55 +101,82 @@ def format_readme_benchmark_table(baseline_data: Dict[str, Any]) -> str:
     std_dev = float(baseline_data.get("error_std_dev", (variance**0.5) if variance > 0 else 0.0))
     pearson_r, r2 = float(baseline_data.get("pearson_r", 0.0)), float(baseline_data.get("r2", 0.0))
 
+    var_cmp = (
+        f"**{(1.0 - variance / 3.150) * 100.0:.1f}% Variance Reduction**"
+        if variance <= 3.150
+        else "Uncalibrated zero-parameter spread"
+    )
+    r2_cmp = (
+        f"**{((r2 - 0.504) / 0.504) * 100.0:.1f}% More Variance Explained**"
+        if r2 >= 0.504
+        else "Honest zero-fitting $R^2$"
+    )
+    mae_cmp = (
+        f"**{(1.0 - mae / 1.809) * 100.0:.1f}% Error Reduction**"
+        if mae <= 1.809
+        else f"+{(mae / 1.809 - 1.0) * 100.0:.1f}% vs. literature continuum"
+    )
+    rmse_cmp = (
+        f"**{(1.0 - rmse / 2.420) * 100.0:.1f}% Error Reduction**"
+        if rmse <= 2.420
+        else f"+{(rmse / 2.420 - 1.0) * 100.0:.1f}% vs. literature continuum"
+    )
+    accel_x = int(80.0 * 3600.0 / max(1.0, t_wall))
+
     rows = [
         [
             "**Mean Absolute Error (MAE)**",
             "`1.809 kcal/mol`",
             f"**`{mae:.4f} kcal/mol`**",
-            f"**{(1.0 - mae / 1.809) * 100.0:.1f}% Error Reduction**",
+            mae_cmp,
         ],
         [
             "**Root Mean Squared Error (RMSE)**",
             "`2.420 kcal/mol`",
             f"**`{rmse:.4f} kcal/mol`**",
-            f"**{(1.0 - rmse / 2.420) * 100.0:.1f}% Error Reduction**",
+            rmse_cmp,
         ],
         ["**Minimum Absolute Error**", "--", f"**`{min_err:.4f} kcal/mol`**", "Exact experimental agreement"],
         [
             "**Maximum Absolute Error**",
             "`14.85 kcal/mol`",
             f"**`{max_err:.4f} kcal/mol`**",
-            "Bounded extreme outlier error",
+            "Bounded extreme outlier error" if max_err <= 14.85 else "Uncalibrated outlier residual",
         ],
         [
             "**Error Variance ($\\sigma_{\\rm err}^2$)**",
             "`3.150 (kcal/mol)²`",
             f"**`{variance:.4f} (kcal/mol)²`**",
-            f"**{(1.0 - variance / 3.150) * 100.0:.1f}% Variance Reduction**",
+            var_cmp,
         ],
         [
             "**Error Standard Deviation ($\\sigma_{\\rm err}$)**",
             "`1.775 kcal/mol`",
             f"**`{std_dev:.4f} kcal/mol`**",
-            "Narrow residual spread",
+            "Narrow residual spread" if std_dev <= 1.775 else "Uncalibrated residual spread",
         ],
-        ["**Pearson Correlation ($R$)**", "`0.710`", f"**`{pearson_r:.4f}`**", "High linear fidelity"],
+        [
+            "**Pearson Correlation ($R$)**",
+            "`0.710`",
+            f"**`{pearson_r:.4f}`**",
+            "High linear fidelity" if pearson_r >= 0.710 else "Honest zero-fitting correlation",
+        ],
         [
             "**Coefficient of Determination ($R^2$)**",
             "`0.504`",
             f"**`{r2:.4f}`**",
-            f"**{((r2 - 0.504) / 0.504) * 100.0:.1f}% More Variance Explained**",
+            r2_cmp,
         ],
         [
             "**Total Benchmark Wall Time (5,952 pairs)**",
             "~80+ CPU hours (MD)",
             f"**`{t_wall:.2f} seconds` ({t_wall / 60.0:.1f} min)**",
-            "**>180x Throughput Acceleration**",
+            f"**>{accel_x}x Throughput Acceleration**",
         ],
         [
             "**Average Screening Throughput**",
             "~0.02 mol/s",
-            f"**`{mat_rate:.2f} molecules/second`** ({1.0 / max(1e-4, mat_rate):.3f} s/pair)",
+            f"**`{mat_rate:.2f} pairs/second`** ({1.0 / max(1e-4, mat_rate):.3f} s/pair)",
             "Direct commodity GPU screening",
         ],
     ]
@@ -162,8 +189,8 @@ def format_readme_benchmark_table(baseline_data: Dict[str, Any]) -> str:
                 [
                     "Benchmark Metric",
                     "Literature Continuum (GAFF / PCM)",
-                    "dens-city (Coupled cDFT + EGNN + KRR)",
-                    "Improvement",
+                    "dens-city (First-Principles cDFT + EGNN + 3D COSMO-RS)",
+                    "Comparison",
                 ],
                 [":---", ":---:", ":---:", ":---:"],
                 rows,

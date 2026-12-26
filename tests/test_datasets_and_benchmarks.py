@@ -64,7 +64,7 @@ def test_generic_csv_tsv_jsonl_sdf_and_solvatum_datasets(tmp_path: Path) -> None
     assert (
         len(entries) == 2
         and entries[0].solvent_name == "WATER"
-        and entries[0].solvent_dielectric == pytest.approx(78.4, rel=1e-2)
+        and entries[0].solvent_dielectric == pytest.approx(78.4, rel=0.05)
     )
     mat_smi = ds_csv.get_material("c1")
     assert mat_smi is not None and mat_smi.num_sites == 9

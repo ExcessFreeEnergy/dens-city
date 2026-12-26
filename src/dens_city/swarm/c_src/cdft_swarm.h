@@ -175,18 +175,18 @@ static inline void compute_observations(Env* env) {
     float* obs = env->observations;
     int idx = 0;
 
-    // 1. Molecular Graph Features (16 floats)
+    // 1. Molecular Graph & First-Principles AQS Mechanical Features (16 floats, TOTAL_OBS_SIZE=152 preserved)
     obs[idx++] = (float)env->graph.num_atoms / (float)MAX_ATOMS;
     obs[idx++] = (float)env->graph.num_bonds / (float)MAX_BONDS;
     obs[idx++] = (float)env->graph.num_ports / (float)MAX_PORTS;
-    obs[idx++] = env->mechanics.molecular_weight / env->targets.max_molecular_weight;
-    obs[idx++] = env->mechanics.rotatable_bond_fraction;
-    obs[idx++] = env->mechanics.aromatic_density;
-    obs[idx++] = env->mechanics.pmi_linearity;
-    obs[idx++] = env->mechanics.kuhn_persistence_proxy;
-    obs[idx++] = (float)env->mechanics.hbd_count / 10.0f;
-    obs[idx++] = (float)env->mechanics.hba_count / 10.0f;
-    obs[idx++] = env->mechanics.fractional_free_volume;
+    obs[idx++] = env->mechanics.molecular_weight / fmaxf(1.0f, env->targets.max_molecular_weight);
+    obs[idx++] = tanhf(env->mechanics.youngs_modulus_gpa / 300.0f);
+    obs[idx++] = tanhf(env->mechanics.shear_modulus_gpa / 50.0f);
+    obs[idx++] = tanhf(env->mechanics.tensile_strength_gpa / 50.0f);
+    obs[idx++] = tanhf(env->mechanics.fracture_toughness_mj_m3 / 15000.0f);
+    obs[idx++] = env->mechanics.rupture_strain;
+    obs[idx++] = env->mechanics.intrinsic_density_g_cm3 / 2.0f;
+    obs[idx++] = tanhf(env->mechanics.elastic_compliance_inv_gpa);
     obs[idx++] = env->mechanics.tpsa_proxy / 200.0f;
     obs[idx++] = (float)env->mechanics.multivalency_count / 8.0f;
     obs[idx++] = (float)env->step_count / (float)MAX_EPISODE_STEPS;
@@ -238,7 +238,7 @@ static inline void c_reset(Env* env) {
     }
     env->current_scaffold_idx = scaffold_frag_idx;
     init_base_scaffold_from_template(&env->graph, &env->lib.fragments[scaffold_frag_idx]);
-    env->mechanics = evaluate_mechanics(&env->graph);
+    env->mechanics = evaluate_mechanics_ex(&env->graph, false);
 
     // If targets are unset, assign balanced default targets
     if (env->targets.max_molecular_weight <= 0.0f) {
@@ -299,8 +299,8 @@ static inline void c_step(Env* env) {
         }
     }
 
-    // Evaluate Mechanics
-    env->mechanics = evaluate_mechanics(&env->graph);
+    // Fast geometry & density on intermediate steps; full anharmonic AQS pull-to-rupture on final_step
+    env->mechanics = evaluate_mechanics_ex(&env->graph, final_step);
 
     // Final Evaluation & Dual Reward
     if (final_step) {
@@ -344,60 +344,43 @@ static inline void c_step(Env* env) {
             }
         }
 
-        // B. Mechanical Heuristics Matches
+        // B. First-Principles Atomistic AQS Mechanical Objectives (zero QSPR heuristic proxies)
+        float e_gpa = env->mechanics.youngs_modulus_gpa;
+        float g_gpa = env->mechanics.shear_modulus_gpa;
+        float sig_max_gpa = env->mechanics.tensile_strength_gpa;
+        float wf_mj_m3 = env->mechanics.fracture_toughness_mj_m3;
+        float eps_f = env->mechanics.rupture_strain;
+        float rho_g_cm3 = env->mechanics.intrinsic_density_g_cm3;
+
+        // Elasticity: rewards compliant, high-strain elastomeric response (not brittle rods!)
+        float e_diff = (e_gpa - 150.0f) / 200.0f;
         float r_elasticity = env->targets.target_elasticity * (
-            2.0f * env->mechanics.rotatable_bond_fraction +
-            1.5f * (1.0f - fminf(1.0f, env->mechanics.kuhn_persistence_proxy)) +
-            0.1f * fminf(20.0f, env->mechanics.crosslink_node_distance)
+            3.0f * tanhf(eps_f / 0.35f) * expf(-0.5f * e_diff * e_diff)
         );
 
+        // Ultimate Tensile Strength sigma_max from anharmonic Morse pull-to-rupture
         float r_tensile = env->targets.target_tensile * (
-            2.5f * env->mechanics.aromatic_density +
-            3.0f * env->mechanics.pmi_linearity +
-            1.0f * (float)fminf(4, env->mechanics.multivalency_count)
+            5.0f * tanhf(sig_max_gpa / 50.0f)
         );
 
+        // Work-of-Fracture Toughness W_f = integral_0^{eps_f} sigma_11 d(eps) [MJ/m^3]
         float r_toughness = env->targets.target_toughness * (
-            1.5f * (float)fminf(6, env->mechanics.hbd_count + env->mechanics.hba_count) +
-            2.0f * fminf(5.0f, env->mechanics.sacrificial_hbond_score) +
-            1.5f * fminf(4.0f, env->mechanics.pi_pi_stacking_score)
+            5.0f * tanhf(wf_mj_m3 / 15000.0f)
         );
 
-        float r_lightweight = env->targets.target_lightweight * (
-            2.0f * env->mechanics.fractional_free_volume -
-            1.0f * env->mechanics.heavy_atom_penalty
-        );
+        // Lightweight: exact Gauss-divergence union-of-spheres intrinsic density [g/cm^3]
+        float rho_score = (rho_g_cm3 > 0.05f) ? fmaxf(0.0f, fminf(1.0f, (1.60f - rho_g_cm3) / 0.80f)) : 0.0f;
+        float r_lightweight = env->targets.target_lightweight * (2.5f * rho_score);
 
         // C. Topological Novelty Bonus (Sub-Microsecond Weisfeiler-Lehman Graph Hash)
         uint64_t g_hash = compute_wl_graph_hash(&env->graph);
         bool is_novel = check_and_insert_hash(env, g_hash);
         float r_novelty = is_novel ? 1.0f : 0.0f;
 
-        // D. Vacuum-Hull Objectives (Ticket 03)
-        // 1. Nodal connectivity f_bar and shear modulus proxy
-        int junction_count = 0;
-        int junction_degree_sum = 0;
-        for (int i = 0; i < env->graph.num_atoms; i++) {
-            if (env->graph.atoms[i].atomic_number > 1) {
-                int deg = 0;
-                for (int b = 0; b < env->graph.num_bonds; b++) {
-                    if (env->graph.bonds[b].atom_u == i || env->graph.bonds[b].atom_v == i) deg++;
-                }
-                if (deg >= 3) {
-                    junction_count++;
-                    junction_degree_sum += deg;
-                }
-            }
-        }
-        float f_bar = (junction_count > 0) ? ((float)junction_degree_sum / (float)junction_count) : 2.0f;
+        // D. Non-Affine Clamped Shear Modulus G [GPa] (zero nodal-degree proxy!)
         float r_shear = 0.0f;
         if (env->targets.target_shear_modulus_proxy > 0.0f) {
-            float f_bonus = (f_bar >= 2.5f) ? (2.0f * (f_bar - 2.0f)) : (-2.0f * (2.5f - f_bar));
-            r_shear = env->targets.target_shear_modulus_proxy * (
-                f_bonus +
-                2.5f * env->mechanics.aromatic_density +
-                1.5f * env->mechanics.pmi_linearity
-            );
+            r_shear = env->targets.target_shear_modulus_proxy * (4.0f * tanhf(g_gpa / 40.0f));
         }
 
         // 2. Precursor Cost Proxy

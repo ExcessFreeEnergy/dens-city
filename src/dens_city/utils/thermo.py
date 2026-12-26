@@ -49,20 +49,66 @@ def compute_lorentz_lorenz_epsilon_k(
     return float(REF_DISPERSION_EPS_K * (f_n / REF_LORENTZ_LORENZ)) if f_n > 1e-6 else float(fallback_epsilon_k)
 
 
-def compute_effective_lj_parameters(sigmas: Sequence[float], epsilons_k: Sequence[float]) -> tuple[float, float]:
-    """Lorentz-Berthelot volume-weighted effective (sigma_eff [Å], epsilon_eff [K]) for a site set."""
+def compute_effective_lj_parameters(
+    sigmas: Sequence[float],
+    epsilons_k: Sequence[float],
+    coords: Sequence[Sequence[float]] | np.ndarray | None = None,
+) -> tuple[float, float]:
+    """Overlap-subtracted 3D union-of-spheres (sigma_eff [Å], surface-intensive epsilon_eff [K]).
+
+    Eliminates both the non-overlapping sphere volume inflation (sum sigma_i^3) and the
+    O(N^2)/O(N) -> O(N) dispersion depth explosion.
+    """
     if not sigmas:
         raise ValueError("Cannot derive effective LJ parameters from an empty site list.")
     if len(sigmas) == 1:
         return float(sigmas[0]), float(epsilons_k[0])
-    sig_arr, eps_arr = np.asarray(sigmas, dtype=np.float64), np.asarray(epsilons_k, dtype=np.float64)
-    valid = sig_arr[sig_arr > 0.0]
-    eff_sigma = float(np.sum(valid**3) ** (1.0 / 3.0)) if valid.size else float(sig_arr[0])
-    if eff_sigma <= 0.0:
-        return eff_sigma, float(eps_arr[0])
-    sig_ij = 0.5 * (sig_arr[:, None] + sig_arr[None, :])
-    eps_ij = np.sqrt(np.maximum(0.0, eps_arr[:, None] * eps_arr[None, :]))
-    return eff_sigma, float(np.sum(eps_ij * (sig_ij**3))) / (eff_sigma**3)
+    sig_arr = np.asarray(sigmas, dtype=np.float64)
+    eps_arr = np.asarray(epsilons_k, dtype=np.float64)
+    n_sites = len(sig_arr)
+
+    if coords is not None:
+        pos = np.asarray(coords, dtype=np.float64)
+        radii = 0.5 * np.maximum(0.1, sig_arr)
+        # Fibonacci sphere quadrature (P=18) for Gauss-divergence union volume & exposed area
+        n_pts = 18
+        idx = np.arange(n_pts, dtype=np.float64) + 0.5
+        phi = np.arccos(1.0 - 2.0 * idx / n_pts)
+        theta = math.pi * (1.0 + math.sqrt(5.0)) * idx
+        u_pts = np.stack([np.sin(phi) * np.cos(theta), np.sin(phi) * np.sin(theta), np.cos(phi)], axis=-1)
+
+        pts = pos[:, None, :] + radii[:, None, None] * u_pts[None, :, :]
+        area_wt = (4.0 * math.pi * (radii**2)) / float(n_pts)
+        diff = pts[:, :, None, :] - pos[None, None, :, :]
+        dist = np.sqrt(np.sum(diff * diff, axis=-1) + 1e-12)
+        occ = 0.5 * (1.0 + np.tanh((dist - radii[None, None, :]) / 0.08))
+        occ = np.where(np.eye(n_sites, dtype=bool)[:, None, :], 1.0, occ)
+        exp_pts = np.prod(occ, axis=-1)
+
+        atom_areas = area_wt * np.sum(exp_pts, axis=1)
+        total_area = float(np.sum(atom_areas))
+        x_cm = np.mean(pos, axis=0)
+        radial_dot = np.sum((pts - x_cm[None, None, :]) * u_pts[None, :, :], axis=-1)
+        vol = max(
+            float((1.0 / 3.0) * np.sum(area_wt[:, None] * exp_pts * radial_dot)),
+            float((4.0 / 3.0) * math.pi * (float(np.max(radii)) ** 3)),
+        )
+        eff_sigma = float((6.0 * vol / math.pi) ** (1.0 / 3.0))
+        if total_area > 1e-6 and eff_sigma > 0.0:
+            weights = atom_areas / total_area
+            sphericity_factor = math.sqrt(min(4.0, max(1.0, total_area / (math.pi * eff_sigma * eff_sigma))))
+            eff_eps = float(np.sum(weights * np.maximum(0.0, eps_arr)) * sphericity_factor)
+            return eff_sigma, eff_eps
+
+    # Fallback when 3D coordinates are absent: intensive weighted mean (no O(N) explosion!)
+    valid = sig_arr > 0.0
+    sig_pos = sig_arr[valid]
+    vol_sum = float(np.sum((sig_pos**3))) if sig_pos.size else float(sig_arr[0] ** 3)
+    # Empirical covalent overlap compaction factor ~0.55 for bonded heavy-atom graphs
+    eff_sigma = float((0.55 * vol_sum) ** (1.0 / 3.0)) if sig_pos.size else float(sig_arr[0])
+    w_s = (sig_arr**2) / max(1e-12, float(np.sum(sig_arr**2)))
+    eff_eps = float(np.sum(w_s * np.maximum(0.0, eps_arr)))
+    return eff_sigma, eff_eps
 
 
 def compute_py_excess_mu(

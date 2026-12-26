@@ -187,12 +187,10 @@ class EGNNForceField:
         self.layers = [EGNNLayer(hidden_dim=hidden_dim, r_cut=r_cut) for _ in range(num_layers)]
         self.readout_mlp = _make_mlp(hidden_dim, hidden_dim, 1)
 
-        self.charge_in_dim, self.max_delta_q = hidden_dim + 4, 0.25
+        self.charge_in_dim, self.max_delta_q = hidden_dim + 4, 0.95
         self.charge_mlp = _make_mlp(self.charge_in_dim, hidden_dim, 1, zero_init=True)
-        self.max_delta_vdw = 3.5
-        self.vdw_mlp = _make_mlp(self.charge_in_dim, hidden_dim, 1, zero_init=True)
-        self.global_in_dim, self.max_delta_global = hidden_dim * 3, 25.0
-        self.global_mlp = _make_mlp(self.global_in_dim, hidden_dim, 1, zero_init=True)
+        # Strict neural/physics boundary: EGNNForceField predicts ONLY microscopic quantum partial
+        # charges q_i(x) and potential energy/forces U(x), F(x). Zero empirical solvation residual heads.
 
         self.diag_zero = (
             (1.0 - Tensor.eye(n_particles, dtype=dtypes.float32)).reshape(1, n_particles, n_particles, 1).realize()
@@ -398,7 +396,7 @@ class EGNNForceField:
         h, _, _, _, _, _ = self._forward_trunk(x, atomic_numbers, atom_mask, edge_mask, collect_intermediates=False)
         return self._readout_energy(h, atom_mask, molecule_mask)
 
-    def compute_solvation_readouts(
+    def predict_charges(
         self,
         x: Tensor,
         atomic_numbers: Tensor,
@@ -407,11 +405,10 @@ class EGNNForceField:
         total_charge: Optional[Tensor | float] = None,
         base_charges: Optional[Tensor] = None,
         solvent_features: Optional[Tensor] = None,
-        solvent_hbond_capacity: Optional[Union[float, Tensor]] = None,
         detach_trunk: bool = False,
         return_global: bool = False,
-    ) -> Tuple[Tensor, ...]:
-        """Predicts conserved quantum charges q_i(x), nonpolar delta_g_vdw, and cooperative delta_g_coop."""
+    ) -> Union[Tensor, Tuple[Tensor, Tensor]]:
+        """Predicts conserved quantum partial charges q_i(x) (zero empirical Delta G_solv heads)."""
         x, atomic_numbers, atom_mask, molecule_mask, edge_mask = self._prepare_inputs(
             x, atomic_numbers, atom_mask, molecule_mask
         )
@@ -426,37 +423,16 @@ class EGNNForceField:
             else self.gb_solver.compute_solvent_descriptors(x, atomic_numbers, atom_mask, base_charges=base_charges)
         )
         q_masked, _ = self._readout_charges(h, sf, atom_mask, molecule_mask, total_charge, base_charges, B, N)
-        delta_vdw_atomic = (
-            _tanh_squash(_eval_node_mlp_aligned(self.vdw_mlp, h, sf), self.max_delta_vdw) * atom_mask
-        ).contiguous()
-        delta_vdw_mol_atomic = (delta_vdw_atomic * molecule_mask.reshape(B, 1, 1)).sum(axis=(1, 2))
-
+        if not return_global:
+            return q_masked
         num_real_nodes = atom_mask.sum(axis=1).maximum(1.0)
         mean_pool = (h * atom_mask).sum(axis=1) / num_real_nodes
         max_pool = (atom_mask > 0.0).where(h, -1e4).max(axis=1)
         h_diff = (h - mean_pool.reshape(B, 1, self.hidden_dim)) * atom_mask
         std_pool = ((h_diff * h_diff).sum(axis=1) / num_real_nodes + 1e-6).sqrt()
-        graph_features = Tensor.cat(mean_pool, max_pool, std_pool, dim=-1)
+        return q_masked, Tensor.cat(mean_pool, max_pool, std_pool, dim=-1)
 
-        delta_g_coop = _tanh_squash(
-            graph_features.sequential(self.global_mlp).reshape(B), self.max_delta_global
-        ) * molecule_mask.reshape(B)
-        if solvent_hbond_capacity is not None:
-            if isinstance(solvent_hbond_capacity, (int, float)):
-                scale: Union[float, Tensor] = math.tanh(max(0.0, float(solvent_hbond_capacity)) / 1.5)
-            else:
-                s_t = (solvent_hbond_capacity.maximum(0.0) / 1.5).tanh()
-                scale = s_t.reshape(1).expand(B) if s_t.numel() == 1 else s_t.reshape(B)
-            delta_g_coop = delta_g_coop * scale
-
-        delta_vdw_mol = delta_vdw_mol_atomic + delta_g_coop
-        return (
-            (q_masked, delta_vdw_mol, delta_vdw_atomic, delta_g_coop, graph_features)
-            if return_global
-            else (q_masked, delta_vdw_mol, delta_vdw_atomic)
-        )
-
-    def compute_ensembled_solvation_readouts(
+    def predict_ensembled_charges(
         self,
         x_ensemble: Tensor,
         atomic_numbers: Tensor,
@@ -465,22 +441,13 @@ class EGNNForceField:
         total_charge: Optional[Union[float, Tensor]] = None,
         base_charges: Optional[Tensor] = None,
         solvent_features: Optional[Tensor] = None,
-        solvent_hbond_capacity: Optional[Union[float, Tensor]] = None,
-        dielectric_constant: Optional[Union[float, Tensor]] = None,
-        gb_solver=None,
         detach_trunk: bool = False,
-        internal_energies: Optional[Tensor] = None,
-        temperature_k: Optional[Union[float, Tensor]] = None,
-        return_global: bool = False,
-        validate_env: bool = True,
-    ) -> Tuple[Tensor, ...]:
-        """Computes Boltzmann conformational ensemble averages across s configurations per molecule."""
-        diel_val, temp_val = _validate_ensemble_env(dielectric_constant, temperature_k, validate_tensors=validate_env)
+    ) -> Tensor:
+        """Predicts conserved quantum partial charges across (B, s, N, 3) conformer ensembles -> (B, s, N)."""
         if len(x_ensemble.shape) == 3:
             x_ensemble = x_ensemble.reshape(1, x_ensemble.shape[0], x_ensemble.shape[1], 3)
         B, s, N, _ = x_ensemble.shape
         x_flat = x_ensemble.reshape(B * s, N, 3)
-
         z_1 = atomic_numbers.reshape(1, N) if len(atomic_numbers.shape) == 1 else atomic_numbers
         z_flat = _expand_conformer(z_1, B, s, (N,))
         if atom_mask is None:
@@ -501,7 +468,6 @@ class EGNNForceField:
             if solvent_features is not None
             else None
         )
-
         if total_charge is None:
             tq_flat: Optional[Tensor] = None
         elif isinstance(total_charge, (int, float)):
@@ -513,35 +479,12 @@ class EGNNForceField:
         else:
             tq_flat = _expand_conformer(total_charge.cast(dtypes.float32), B, s, (1, 1))
 
-        if solvent_hbond_capacity is None or isinstance(solvent_hbond_capacity, (int, float)):
-            cap_flat: Optional[Union[float, Tensor]] = (
-                None if solvent_hbond_capacity is None else float(solvent_hbond_capacity)
-            )
-        elif solvent_hbond_capacity.numel() == 1:
-            cap_flat = solvent_hbond_capacity.reshape(())
-        else:
-            cap_flat = _expand_conformer(solvent_hbond_capacity, B, s, ())
-
-        diel_flat: Union[float, Tensor] = (
-            (
-                diel_val.reshape(1).expand(B * s)
-                if diel_val.numel() == 1
-                else _expand_conformer(diel_val.cast(dtypes.float32), B, s, ())
-            )
-            if isinstance(diel_val, Tensor)
-            else diel_val
-        )
-
-        gb = gb_solver if gb_solver is not None else self.gb_solver
         total_conf, max_chunk = B * s, 1024
-        q_list, vdw_list, gcoop_list, gf_list, gb_list = [], [], [], [], []
+        q_chunks = []
         for c_start in range(0, total_conf, max_chunk):
             c_end = min(c_start + max_chunk, total_conf)
             sl, single = slice(c_start, c_end), (c_start == 0 and c_end == total_conf)
-            cap_c = (
-                cap_flat[sl] if (not single and isinstance(cap_flat, Tensor) and len(cap_flat.shape) > 0) else cap_flat
-            )
-            q_c, vdw_c, _, gcoop_c, gf_c = self.compute_solvation_readouts(
+            q_c = self.predict_charges(
                 x=x_flat if single else x_flat[sl],
                 atomic_numbers=z_flat if single else z_flat[sl],
                 atom_mask=m_flat if single else m_flat[sl],
@@ -549,73 +492,18 @@ class EGNNForceField:
                 total_charge=tq_flat if (single or tq_flat is None) else tq_flat[sl],
                 base_charges=bq_flat if (single or bq_flat is None) else bq_flat[sl],
                 solvent_features=sf_flat if (single or sf_flat is None) else sf_flat[sl],
-                solvent_hbond_capacity=cap_c,
                 detach_trunk=detach_trunk,
-                return_global=True,
-            )
-            gb_c = gb.compute_solvation_free_energy(
-                x=x_flat if single else x_flat[sl],
-                charges=q_c,
-                atomic_numbers=z_flat if single else z_flat[sl],
-                atom_mask=m_flat if single else m_flat[sl],
-                dielectric_constant=diel_flat[sl] if (not single and isinstance(diel_flat, Tensor)) else diel_flat,
+                return_global=False,
             )
             if single:
-                q_pred, delta_vdw_mol, delta_g_coop, graph_features, gb_tensor = q_c, vdw_c, gcoop_c, gf_c, gb_c
+                q_all = q_c
                 break
             if detach_trunk:
-                Tensor.realize(q_c, vdw_c, gcoop_c, gf_c, gb_c)
-            q_list.append(q_c)
-            vdw_list.append(vdw_c)
-            gcoop_list.append(gcoop_c)
-            gf_list.append(gf_c)
-            gb_list.append(gb_c)
+                q_c.realize()
+            q_chunks.append(q_c)
         else:
-            q_pred, delta_vdw_mol = Tensor.cat(*q_list, dim=0), Tensor.cat(*vdw_list, dim=0)
-            delta_g_coop, graph_features, gb_tensor = (
-                Tensor.cat(*gcoop_list, dim=0),
-                Tensor.cat(*gf_list, dim=0),
-                Tensor.cat(*gb_list, dim=0),
-            )
-
-        if detach_trunk:
-            Tensor.realize(q_pred, delta_vdw_mol, delta_g_coop, graph_features, gb_tensor)
-
-        from dens_city.utils.thermo import K_TO_KCAL
-
-        kb_t: Union[float, Tensor] = (
-            (temp_val.cast(dtypes.float32).maximum(10.0) * K_TO_KCAL).reshape(1, 1)
-            if isinstance(temp_val, Tensor)
-            else K_TO_KCAL * max(10.0, float(temp_val))
-        )
-        if internal_energies is not None:
-            e_int, gb_2d = internal_energies.reshape(B, s), gb_tensor.reshape(B, s)
-            gb_diff = (gb_2d - gb_2d[:, :1]).maximum(-15.0).minimum(15.0)
-            if isinstance(diel_flat, Tensor):
-                e_eff = e_int + gb_diff * (diel_flat.reshape(B, s) > 2.5).cast(dtypes.float32)
-            else:
-                e_eff = e_int + gb_diff if diel_flat > 2.5 else e_int
-            valid_mask = (e_int < 500.0).cast(dtypes.float32)
-            e_min = (valid_mask > 0.0).where(e_eff, 1e6).min(axis=1, keepdim=True)
-            w_unnorm = (-(e_eff - e_min).maximum(0.0).minimum(50.0) / kb_t).exp() * valid_mask
-            w_sum = w_unnorm.sum(axis=1, keepdim=True)
-            gs_fallback = (Tensor.arange(s) == 0).cast(dtypes.float32).reshape(1, s).expand(B, s)
-            w = (w_sum > 1e-6).where(w_unnorm / w_sum.maximum(1e-8), gs_fallback)
-        else:
-            w = x_ensemble[:, :, 0, 0].ones_like() * (1.0 / float(s))
-
-        total_solv_mean = ((delta_vdw_mol + gb_tensor).reshape(B, s) * w).sum(axis=1)
-        gb_mean = (gb_tensor.reshape(B, s) * w).sum(axis=1)
-        q_mean = (q_pred.reshape(B, s, N) * w.reshape(B, s, 1)).sum(axis=1)
-        if return_global:
-            return (
-                q_mean,
-                total_solv_mean,
-                gb_mean,
-                (graph_features.reshape(B, s, -1) * w.reshape(B, s, 1)).sum(axis=1),
-                (delta_g_coop.reshape(B, s) * w).sum(axis=1),
-            )
-        return q_mean, total_solv_mean, gb_mean
+            q_all = Tensor.cat(*q_chunks, dim=0)
+        return q_all.reshape(B, s, N)
 
     def compute_charges(
         self,
@@ -629,7 +517,7 @@ class EGNNForceField:
         detach_trunk: bool = False,
     ) -> Tensor:
         """Predicts conformation-dependent quantum partial charges."""
-        return self.compute_solvation_readouts(
+        return self.predict_charges(
             x=x,
             atomic_numbers=atomic_numbers,
             atom_mask=atom_mask,
@@ -638,7 +526,8 @@ class EGNNForceField:
             base_charges=base_charges,
             solvent_features=solvent_features,
             detach_trunk=detach_trunk,
-        )[0]
+            return_global=False,
+        )
 
     def compute_forces(
         self,

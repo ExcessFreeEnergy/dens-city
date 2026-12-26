@@ -1,7 +1,7 @@
 """
 High-throughput batch pipeline execution logic for dens-city.
 Encapsulates single-material and batched execution (cDFT screening -> Spatial Prior ->
-Boltzmann Generator -> EGNN/Delta-KRR Readouts -> Async Artifact Export).
+Boltzmann Generator -> EGNN/3D COSMO-RS Readouts -> Async Artifact Export).
 """
 
 from __future__ import annotations
@@ -271,10 +271,17 @@ def compute_conformer_internal_energy_diffs(coords_ens: np.ndarray, mat: Materia
     return delta_e
 
 
+def _extract_atom_counts(z_list: List[int]) -> np.ndarray:
+    """Count [heavy, O, N, halogen] atoms purely from atomic numbers."""
+    n_heavy = sum(1 for z in z_list if z > 1)
+    n_o = sum(1 for z in z_list if z == 8)
+    n_n = sum(1 for z in z_list if z == 7)
+    n_hal = sum(1 for z in z_list if z in (9, 17, 35, 53))
+    return np.array([float(n_heavy), float(n_o), float(n_n), float(n_hal)], dtype=np.float32)
+
+
 def _get_or_warm_solute_conformers(mat: Material, s_fixed: int = 16) -> Tuple[Any, ...]:
     """Thread-safe lookup/generation of deterministic rotamer ensemble and descriptors for a solute."""
-    from dens_city.training import extract_atom_counts
-
     n_sites_real, n_rot = mat.num_sites, getattr(mat, "num_rotatable_bonds", 0)
     z_list = [getattr(s, "atomic_number", 6) for s in mat.sites] if mat.sites else [6] * max(1, n_sites_real)
     solute_key = (
@@ -299,7 +306,7 @@ def _get_or_warm_solute_conformers(mat: Material, s_fixed: int = 16) -> Tuple[An
     div_conf = generate_conformer_rotamer_diversity(x_ground, z_list, bonds, n_rot=n_rot, n_conf=s_fixed, seed=42)
     delta_e = compute_conformer_internal_energy_diffs(div_conf[:, :n_sites_real], mat)
     bq_list = mat.base_charges or mat.compute_topological_base_charges(kappa=0.10, q_max=0.50)
-    atom_counts = extract_atom_counts(np.asarray(z_list, dtype=np.int32))
+    atom_counts = _extract_atom_counts(z_list)
     entry = (div_conf.copy(), delta_e.copy(), bq_list, z_list, atom_counts, x_ground, bonds)
     with _GLOBAL_CACHE_LOCK:
         _GLOBAL_SOLUTE_CONFORMER_CACHE[solute_key] = entry
@@ -919,6 +926,9 @@ class _ReadoutInputs:
     formal_charge: np.ndarray
     is_vacuum: np.ndarray
     temp_k: float
+    solvent_names: List[str] = field(default_factory=list)
+    input_charges: np.ndarray = field(default_factory=lambda: np.zeros((0, 128), dtype=np.float32))
+    has_input_charges: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))
 
 
 @dataclass
@@ -928,8 +938,6 @@ class _GpuReadouts:
     q_mean: np.ndarray
     u_egnn: np.ndarray
     f_egnn: np.ndarray
-    krr_res: np.ndarray
-    krr_density: np.ndarray
 
 
 def _prepare_batch_solvers(prepared_batch: PreparedMolecularBatch) -> Tuple[MolecularBatch, BatchedTinyCDFT, Any]:
@@ -1086,8 +1094,8 @@ def _resolve_solvent_and_pair_terms(
             get_solvent_descriptors_vector(s_name),
             p.hbond_capacity,
             (np.pi / 6.0) * p.number_density_a3 * (p.kinetic_diameter_a**3),
-            p.abraham_alpha,
-            p.abraham_beta,
+            p.hbond_donor_moment,
+            p.hbond_acceptor_moment,
             p.kinetic_diameter_a,
             p.number_density_a3,
             p.refractive_index,
@@ -1172,6 +1180,9 @@ def _pack_readout_inputs(
         formal_charge=np.zeros(batch_size, dtype=np.float32),
         is_vacuum=np.zeros(batch_size, dtype=bool),
         temp_k=298.15,
+        solvent_names=["vacuum"] * batch_size,
+        input_charges=np.zeros((batch_size, n_pad), dtype=np.float32),
+        has_input_charges=np.zeros(batch_size, dtype=bool),
     )
     temps: List[float] = []
     for li, oi in enumerate(task_indices):
@@ -1214,11 +1225,17 @@ def _pack_readout_inputs(
             z_list[:n_real],
             bq_list[:n_real],
         )
+        if n_real > 0 and mat.sites:
+            q_in = np.array([float(getattr(s, "charge", 0.0)) for s in mat.sites[:n_real]], dtype=np.float32)
+            if np.all(np.isfinite(q_in)) and float(np.max(np.abs(q_in))) > 1e-6:
+                inp.input_charges[li, :n_real] = q_in
+                inp.has_input_charges[li] = True
         inp.mask[li, :n_real, :], inp.delta_e[li], inp.atom_counts[li] = 1.0, delta_e, atom_counts
 
         s_name = getattr(task, "solvent_name", None) or "vacuum"
         is_vac = _is_vacuum_solvent(s_name)
         inp.is_vacuum[li] = is_vac
+        inp.solvent_names[li] = "vacuum" if is_vac else s_name
         temp_k = float(mat.temperature_k if mat.temperature_k is not None else getattr(task, "temperature_k", 298.15))
         temps.append(temp_k)
         if not is_vac:
@@ -1236,8 +1253,10 @@ def _pack_readout_inputs(
 
 
 def _evaluate_gpu_readouts(inp: _ReadoutInputs, batch_size: int, eval_loocv: bool) -> _GpuReadouts:
-    from dens_city.training import assemble_physical_descriptor_tensor, predict_krr_residual_tensor
+    """Evaluate first-principles EGNN quantum charges -> GPU 3D COSMO-RS + ALPB electrostatics."""
+    from dens_city.cdft.cosmo_rs import get_global_cosmo_engine
 
+    del eval_loocv  # KRR empirical residual memorization has been permanently purged.
     if inp.dielectric.size == 0 or not (np.all(np.isfinite(inp.dielectric)) and np.all(inp.dielectric > 0.0)):
         raise ValueError("dielectric_constant Tensor must contain only positive finite values")
     if not (math.isfinite(inp.temp_k) and inp.temp_k > 0.0):
@@ -1251,9 +1270,8 @@ def _evaluate_gpu_readouts(inp: _ReadoutInputs, batch_size: int, eval_loocv: boo
     )
     t_mask, t_mol_mask = Tensor(inp.mask, dtype=dtypes.float32), Tensor(inp.mol_mask, dtype=dtypes.float32)
     t_delta_e, t_diel = Tensor(inp.delta_e, dtype=dtypes.float32), Tensor(inp.dielectric, dtype=dtypes.float32)
-    t_hbond, t_total_q = Tensor(inp.hbond, dtype=dtypes.float32), Tensor(inp.formal_charge, dtype=dtypes.float32)
-    t_temp = Tensor([inp.temp_k], dtype=dtypes.float32)
-    Tensor.realize(t_x, t_z, t_bq, t_mask, t_mol_mask, t_delta_e, t_diel, t_hbond, t_total_q, t_temp)
+    t_total_q = Tensor(inp.formal_charge, dtype=dtypes.float32)
+    Tensor.realize(t_x, t_z, t_bq, t_mask, t_mol_mask, t_delta_e, t_diel, t_total_q)
 
     x_flat = t_x.reshape(batch_size * s_fixed, n_pad, 3)
     z_flat = t_z.reshape(batch_size, 1, n_pad).expand(batch_size, s_fixed, n_pad).reshape(batch_size * s_fixed, n_pad)
@@ -1270,7 +1288,7 @@ def _evaluate_gpu_readouts(inp: _ReadoutInputs, batch_size: int, eval_loocv: boo
     )
 
     egnn_model = get_global_egnn_model()
-    q_mean_t, total_solv_t, gb_mean_t, h_mol_mean_t, _ = egnn_model.compute_ensembled_solvation_readouts(
+    q_ens_t = egnn_model.predict_ensembled_charges(
         x_ensemble=t_x,
         atomic_numbers=t_z,
         atom_mask=t_mask,
@@ -1278,28 +1296,53 @@ def _evaluate_gpu_readouts(inp: _ReadoutInputs, batch_size: int, eval_loocv: boo
         total_charge=t_total_q,
         base_charges=t_bq,
         solvent_features=sf_4d,
-        solvent_hbond_capacity=t_hbond,
-        dielectric_constant=t_diel,
-        gb_solver=gb_solver,
         detach_trunk=True,
-        internal_energies=t_delta_e,
-        temperature_k=t_temp,
-        return_global=True,
-        validate_env=False,
     )
     u_egnn_t, f_egnn_t = egnn_model.get_jit_evaluator()(t_x[:, 0, :, :].contiguous(), t_z, t_mask, t_mol_mask)
-    d_phys_t = assemble_physical_descriptor_tensor(inp.atom_counts, gb_mean_t, inp.vdw_solv, batch_size)
-    krr_res_t, krr_density_t = predict_krr_residual_tensor(h_mol_mean_t, d_phys_t, inp.s_vec, eval_loocv=eval_loocv)
+    Tensor.realize(q_ens_t, u_egnn_t, f_egnn_t)
 
-    Tensor.realize(total_solv_t, gb_mean_t, q_mean_t, h_mol_mean_t, u_egnn_t, f_egnn_t, krr_res_t, krr_density_t)
+    # First-principles Boltzmann conformer ensemble weighting for mean charges and ALPB diagnostic readout
+    q_ens_np = q_ens_t.numpy()
+    kbt = 1.98720425864083e-3 * max(50.0, float(inp.temp_k))
+    e_int_np = np.asarray(inp.delta_e, dtype=np.float64)
+    valid = (e_int_np < 500.0) & np.isfinite(e_int_np)
+    w_np = np.zeros((batch_size, s_fixed), dtype=np.float64)
+    for bi in range(batch_size):
+        if np.any(valid[bi]):
+            ev = e_int_np[bi] - np.min(e_int_np[bi, valid[bi]])
+            wu = np.where(valid[bi], np.exp(-np.clip(ev / kbt, 0.0, 50.0)), 0.0)
+            ws = float(np.sum(wu))
+            w_np[bi] = wu / ws if ws > 0.0 else np.eye(1, s_fixed)[0]
+        else:
+            w_np[bi, 0] = 1.0
+    q_mean_np = np.sum(q_ens_np * w_np[:, :, None], axis=1).astype(np.float32)
+
+    # Use input .mol2 partial charges directly for 3D COSMO-RS when provided (WikiSkill Rule 1);
+    # fall back to EGNNForceField.predict_ensembled_charges when absent or identically zero.
+    cosmo_charges_ens = q_ens_np.copy()
+    if inp.has_input_charges.shape[0] == batch_size and inp.input_charges.shape == (batch_size, n_pad):
+        for bi in range(batch_size):
+            if bool(inp.has_input_charges[bi]):
+                cosmo_charges_ens[bi] = inp.input_charges[bi][None, :]
+
+    # GPU-vectorized 3D COSMO-RS solvation free energy (zero KRR, zero Abraham tables, zero neural residual heads)
+    cosmo_engine = get_global_cosmo_engine(batch_size=min(64, max(16, batch_size * 4)))
+    solv_names = inp.solvent_names if inp.solvent_names else ["vacuum"] * batch_size
+    cosmo_out = cosmo_engine.evaluate_solvation_ensemble(
+        coords_ens=inp.x,
+        atomic_nums=inp.z,
+        atom_mask=inp.mask[:, :, 0],
+        charges_ens=cosmo_charges_ens,
+        internal_energies=inp.delta_e,
+        solvent_names=solv_names,
+        temp_k=inp.temp_k,
+    )
     return _GpuReadouts(
-        total_solv=total_solv_t.numpy(),
-        gb_mean=gb_mean_t.numpy(),
-        q_mean=q_mean_t.numpy(),
+        total_solv=cosmo_out.total_dg_kcal.astype(np.float32),
+        gb_mean=cosmo_out.elec_cosmo_kcal.astype(np.float32),
+        q_mean=q_mean_np,
         u_egnn=u_egnn_t.numpy(),
         f_egnn=f_egnn_t.numpy(),
-        krr_res=krr_res_t.numpy(),
-        krr_density=krr_density_t.numpy(),
     )
 
 
@@ -1316,7 +1359,6 @@ def _assemble_batch_results(
     results_map = dict(prepared_batch.results_map)
     n_mats = max(1, len(prepared_batch.loaded_materials))
     t_total_per_mat, t_bg_per_mat = (time.perf_counter() - t_start) / n_mats, t_bg / n_mats
-    eval_loocv = getattr(prepared_batch, "eval_loocv", False)
 
     for li, oi in enumerate(prepared_batch.task_indices):
         mat, task = prepared_batch.loaded_materials[li], prepared_batch.tasks[oi]
@@ -1327,22 +1369,12 @@ def _assemble_batch_results(
             f_np = readouts.f_egnn[li, :n_real]
             egnn_f_rms = float(np.sqrt(np.mean(f_np**2))) if len(f_np) > 0 else 0.0
             if is_vac:
-                dg_born, krr_res, krr_dens, solv_dg = 0.0, 0.0, 0.0, 0.0
+                dg_born, solv_dg = 0.0, 0.0
             else:
-                dg_born, krr_res, krr_dens = (
-                    float(readouts.gb_mean[li]),
-                    float(readouts.krr_res[li, 0]),
-                    float(readouts.krr_density[li, 0]),
-                )
-                solv_dg = (
-                    vdw_solv
-                    + (float(readouts.total_solv[li]) - dg_born)
-                    + dg_born
-                    + krr_res
-                    + float(inp.dg_self_assoc[li])
-                )
+                dg_born = float(readouts.gb_mean[li])
+                solv_dg = float(readouts.total_solv[li])
         else:
-            dg_born, quantum_q, krr_res, krr_dens, egnn_u, egnn_f_rms = None, None, None, None, None, None
+            dg_born, quantum_q, egnn_u, egnn_f_rms = None, None, None, None
             solv_dg = 0.0 if is_vac else vdw_solv
 
         m_name = _material_basename(getattr(task, "material_path_or_name", None) or mat.name)
@@ -1363,9 +1395,9 @@ def _assemble_batch_results(
             quantum_charges=quantum_q,
             egnn_energy=egnn_u,
             egnn_force_rms=egnn_f_rms,
-            krr_residual_kcal_mol=krr_res,
-            krr_loocv_residual_kcal_mol=krr_res if eval_loocv else None,
-            krr_epistemic_density=krr_dens,
+            krr_residual_kcal_mol=None,
+            krr_loocv_residual_kcal_mol=None,
+            krr_epistemic_density=None,
             solvent_name=getattr(task, "solvent_name", "vacuum") if task else "vacuum",
             solvent_dielectric=float(inp.dielectric[li]),
             artifact_dir=os.path.join(task.out_dir, m_name),
@@ -1378,7 +1410,7 @@ def execute_prepared_batch(
     prepared_batch: PreparedMolecularBatch,
     async_writer: Optional[AsyncArtifactWriter] = None,
 ) -> List[MaterialPipelineResult]:
-    """Executes cDFT JIT minimization -> Boltzmann Generator JIT -> EGNN/Delta-KRR readouts for a prepared batch."""
+    """Executes cDFT JIT minimization -> Boltzmann Generator JIT -> EGNN/3D COSMO-RS readouts for a prepared batch."""
     batch_tasks = prepared_batch.tasks
     if not prepared_batch.loaded_materials:
         return [prepared_batch.results_map[i] for i in range(len(batch_tasks))]

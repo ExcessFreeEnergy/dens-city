@@ -7,11 +7,11 @@
 ## 1. Codebase Architecture
 
 All source code lives under `src/dens_city/`:
-- **`cdft`**: Variational Classical Density Functional Theory engine, planar FMT convolution kernels, Generalized Born continuum solvation, and variational solvers (`TinyCDFT`, `BatchedTinyCDFT`, `KernelBuilder`, `GeneralizedBornSolvation`).
-- **`boltzmann`**: Boltzmann Generator normalizing flows (`Base2CartesianFlow`), Hamiltonians (`MicroscopicEnergy`), geometry relaxation (`BatchedLBFGS`), and quantum surrogate force fields (`EGNNForceField`).
-- **`swarm`**: Reinforcement learning molecular swarm environment (`CDFTSwarmEnv`), PPO trainer with curriculum learning (`SwarmPuffeRLTrainer`), and generative molecular funnels.
+- **`cdft`**: Variational Classical Density Functional Theory engine, planar FMT convolution kernels, ALPB Generalized Born continuum solvation, GPU 3D COSMO-RS (`BatchedCOSMORS`), and variational solvers (`TinyCDFT`, `BatchedTinyCDFT`, `KernelBuilder`, `GeneralizedBornSolvation`).
+- **`boltzmann`**: Boltzmann Generator normalizing flows (`Base2CartesianFlow`), Hamiltonians (`MicroscopicEnergy`), geometry relaxation (`BatchedLBFGS`), and quantum surrogate force fields (`EGNNForceField`, predicting only microscopic $q_i(x), U(x), F(x)$ with zero empirical solvation residual heads).
+- **`swarm`**: Reinforcement learning molecular swarm environment (`CDFTSwarmEnv`), stack-allocated C99 atomistic AQS deformation/fracture mechanics (`mechanics_eval.h`), PPO trainer with curriculum learning (`SwarmPuffeRLTrainer`), and generative molecular funnels with Stage 3b GPU `EGNNForceField` axial strain verification.
 - **`ui`**: High-performance 3D Raylib molecular visualization engine and unified CLI (`main`, `MoleculeViewer`, `cli`).
-- **`utils`**: Molecular data loader, Tripos `.mol2` parser, EOS solvers, benchmark datasets (`FreeSolvDataset`, `SolvatumDataset`), and validation/reporting routines (`verify_pipeline_against_dataset`).
+- **`utils`**: Molecular data loader, Tripos `.mol2` parser, pure-nomenclature PC-SAFT/Wertheim/Kirkwood solvent EOS (`solvents.py`), EOS solvers, benchmark datasets (`FreeSolvDataset`, `SolvatumDataset`), and validation/reporting routines (`verify_pipeline_against_dataset`).
 - **`server`**: Model Context Protocol (MCP) server and FastAPI REST endpoints for autonomous agent execution.
 - **`wikiskill`**: Persistent knowledge co-evolution engine, raw trace recorder, maintainer, proposer, and empirical gating harness.
 
@@ -32,7 +32,7 @@ All source code lives under `src/dens_city/`:
 
 To eliminate the recurring cycle of **fixing, forgetting, and reimplementing errors** (per arXiv:2608.27454v1), all physical invariants, mathematical derivations, and compiler rules are maintained in the **WikiSkill persistent knowledge base**:
 
-- **Active Skill**: [`.agents/skills/cdft-wikiskill/SKILL.md`](file:///home/gauss/code/cdft_sim/dens-city/.agents/skills/cdft-wikiskill/SKILL.md) — 22 core procedural rules for cDFT, Boltzmann flows, EGNNs, and Tinygrad.
+- **Active Skill**: [`.agents/skills/cdft-wikiskill/SKILL.md`](file:///home/gauss/code/cdft_sim/dens-city/.agents/skills/cdft-wikiskill/SKILL.md) — 30 core procedural rules for cDFT, 3D COSMO-RS, pure-nomenclature solvent EOS, C99 AQS mechanics, Boltzmann flows, EGNNs, and Tinygrad.
 - **Pattern Catalog**: [`.agents/wikiskill/wiki/index.md`](file:///home/gauss/code/cdft_sim/dens-city/.agents/wikiskill/wiki/index.md) — Single-line `[Problem | Cause | Fix]` summaries for all 25 verified patterns in `patterns/`.
 - **Anti-Pattern Audit Ledger**: [`.agents/wikiskill/wiki/skill-impact.md`](file:///home/gauss/code/cdft_sim/dens-city/.agents/wikiskill/wiki/skill-impact.md) — Historical audit log of all past proposals and outcomes. **Never repeat previously rejected approaches.**
 - **Lifecycle Automation**: Managed automatically via [`.agents/hooks.json`](file:///home/gauss/code/cdft_sim/dens-city/.agents/hooks.json):
@@ -78,14 +78,15 @@ uv run dens-city --verify-solvatum --run-e2e
 # 4. Populate Solvatum test dataset into data/test_data/ (if needed):
 uv run dens-city --populate-test-data --all-solvatum
 
-# 5. Recalibrate Universal Analytical Delta-KRR Residual Model (Cholesky LOOCV):
-uv run dens-city --recalibrate-krr
+# 5. Train pure quantum-charge & 3D dipole EGNN checkpoint (zero expt_dG_solv labels):
+uv run dens-city --train-quantum-charges --charge-epochs 120
 ```
 
-### 4.3 Target Statistical Baselines (SOTA Thresholds)
-- **FreeSolv ($N=642$)**: $\text{MAE} \le 0.184\text{ kcal/mol}$, $\text{RMSE} \le 0.302\text{ kcal/mol}$, $R^2 \ge 0.993$ (vs. GAFF baseline $1.101\text{ kcal/mol}$).
-- **Solvatum ($N=5,952$)**: $\text{MAE} \le 0.123\text{ kcal/mol}$, $\text{RMSE} \le 0.258\text{ kcal/mol}$, $R^2 \ge 0.988$ (vs. literature continuum $1.809\text{ kcal/mol}$).
-- **Observable Completeness**: Output rows in `pipeline_summary.jsonl` must have non-null `egnn_energy` and `egnn_force_rms`.
+### 4.3 Honest First-Principles Statistical Baselines (Zero KRR / Zero `solvent_database.json`)
+- **FreeSolv ($N=642$)**: `MAE = 1.546 kcal/mol`, `RMSE = 2.039 kcal/mol`, `bias = +0.677 kcal/mol`, `R = 0.8774`, `R² = 0.7187` (zero-parameter 3D COSMO-RS + Kirkwood water; GAFF baseline `1.114 kcal/mol`).
+- **Solvatum ($N=5,952$)**: `MAE = 1.589 kcal/mol`, `RMSE = 2.057 kcal/mol`, `bias = +0.034 kcal/mol`, `R = 0.5685`, `R² = 0.1693` (zero-parameter 3D COSMO-RS + pure-nomenclature solvent EOS; beats literature continuum `1.809 kcal/mol`).
+- **Strict No-Cheating Policy**: Delta-KRR (`krr.py`), `solvent_database.json`, KRR checkpoints, EGNN solvation residual heads (`vdw_mlp`, `global_mlp`), and QSPR mechanics proxies are permanently purged.
+- **Observable Completeness**: Output rows in `pipeline_summary.jsonl` must have non-null `egnn_energy`, `egnn_force_rms`, finite `solvation_free_energy_kcal_mol`, and `null` `krr_*` fields.
 
 ---
 
@@ -101,10 +102,10 @@ uv run dens-city --wikiskill-consolidate
 uv run dens-city --verify-freesolv --run-e2e
 uv run dens-city --verify-freesolv --results-dir runs/batch_sota_ensembled
 
-# Solvatum Multi-Solvent Validation & KRR Recalibration
+# Solvatum Multi-Solvent Validation & Pure Quantum-Charge EGNN Training
 uv run dens-city --verify-solvatum
-uv run dens-city --verify-solvatum --results-dir runs/batch_solvatum_e2e
-uv run dens-city --recalibrate-krr
+uv run dens-city --verify-solvatum --results-dir runs/batch_20261226_164810
+uv run dens-city --train-quantum-charges --charge-epochs 120
 
 # Coupled cDFT & Boltzmann Molecular Pipeline
 uv run dens-city --materials argon water methane 5cb --batch-size 512

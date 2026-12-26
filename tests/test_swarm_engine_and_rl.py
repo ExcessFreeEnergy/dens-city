@@ -501,3 +501,80 @@ def test_swarm_chemistry_diversity_sampler_and_rl_stage(tmp_path: Path) -> None:
     assert summary["spec_name"] == "conjugated_oled_semiconductors" and summary["validity_rate_pct"] >= 90.0
     assert summary["sa_score_mean"] < 8.0 and summary["internal_diversity"] > 0.0 and len(summary["candidates"]) == 10
     assert (tmp_path / "conjugated_oled_semiconductors_evaluation.json").exists()
+
+
+def _eval_smiles_mechanics_c99(smi: str) -> dict[str, float]:
+    from dens_city.swarm.env import evaluate_molecule_mechanics_c99
+
+    mol = Chem.AddHs(Chem.MolFromSmiles(smi))
+    params = AllChem.ETKDGv3()
+    params.randomSeed = 42
+    AllChem.EmbedMolecule(mol, params)
+    if AllChem.MMFFHasAllMoleculeParams(mol):
+        AllChem.MMFFOptimizeMolecule(mol, maxIters=200)
+    conf = mol.GetConformer()
+    coords = np.array(
+        [
+            [conf.GetAtomPosition(i).x, conf.GetAtomPosition(i).y, conf.GetAtomPosition(i).z]
+            for i in range(mol.GetNumAtoms())
+        ],
+        dtype=np.float32,
+    )
+    z = np.array([a.GetAtomicNum() for a in mol.GetAtoms()], dtype=np.int32)
+    ar = np.array([1 if a.GetIsAromatic() else 0 for a in mol.GetAtoms()], dtype=np.int32)
+    bonds = [
+        (b.GetBeginAtomIdx(), b.GetEndAtomIdx(), 4 if b.GetIsAromatic() else int(b.GetBondTypeAsDouble()))
+        for b in mol.GetBonds()
+    ]
+    return evaluate_molecule_mechanics_c99(coords, z, bonds, is_aromatic=ar)
+
+
+def test_adversarial_mechanics_anti_cheat_and_zero_malloc() -> None:
+    """First-principles C99 AQS mechanics defeats all 4 QSPR proxy traps and allocates zero bytes in c_step."""
+    # 1. Pendant lateral aromatic rings must NOT increase axial tensile strength sigma_max
+    rod = _eval_smiles_mechanics_c99("c1ccc(-c2ccc(-c3ccccc3)cc2)cc1")
+    pendant = _eval_smiles_mechanics_c99("c1ccc(-c2cc(-c3ccccc3)c(-c3ccccc3)cc2)cc1")
+    assert pendant["tensile_strength_gpa"] < rod["tensile_strength_gpa"]
+    assert pendant["youngs_modulus_gpa"] < rod["youngs_modulus_gpa"]
+
+    # 2. Weakest-link central peroxide (-O-O-) / disulfide (-S-S-) lowers sigma_max & E despite rod linearity
+    peroxide = _eval_smiles_mechanics_c99("c1ccc(OOc2ccccc2)cc1")
+    disulfide = _eval_smiles_mechanics_c99("c1ccc(SSc2ccccc2)cc1")
+    assert peroxide["tensile_strength_gpa"] < rod["tensile_strength_gpa"]
+    assert disulfide["tensile_strength_gpa"] < rod["tensile_strength_gpa"] * 0.65
+    assert disulfide["youngs_modulus_gpa"] < rod["youngs_modulus_gpa"] * 0.40
+
+    # 3. Outward non-bridging -OH gives strictly zero H-bond energy; load-bridging H-bond loop is attractive
+    from dens_city.swarm.env import evaluate_molecule_mechanics_c99
+
+    coords_bridge = np.array(
+        [[0.0, 0.0, 0.0], [1.4, 0.0, 0.0], [2.38, 0.0, 0.0], [4.28, 0.0, 0.0], [5.68, 0.0, 0.0]],
+        dtype=np.float32,
+    )
+    coords_outward = coords_bridge.copy()
+    coords_outward[2] = [1.4, 0.98, 0.0]
+    zs = np.array([6, 8, 1, 8, 6], dtype=np.int32)
+    bs = [(0, 1, 1), (1, 2, 1), (3, 4, 1)]
+    hb_bridge = evaluate_molecule_mechanics_c99(coords_bridge, zs, bs)
+    hb_outward = evaluate_molecule_mechanics_c99(coords_outward, zs, bs)
+    assert hb_bridge["hbond_rupture_energy_ev"] < -0.15
+    assert hb_outward["hbond_rupture_energy_ev"] == pytest.approx(0.0, abs=1e-6)
+
+    # 4. Sterically hindered 2,2',6,6'-tetramethylbiphenyl is stiffer axially than unhindered biphenyl & diphenylethane
+    biphenyl = _eval_smiles_mechanics_c99("c1ccc(-c2ccccc2)cc1")
+    tetra_mb = _eval_smiles_mechanics_c99("Cc1cccc(C)c1-c2c(C)cccc2C")
+    dpe = _eval_smiles_mechanics_c99("c1ccc(CCc2ccccc2)cc1")
+    assert tetra_mb["youngs_modulus_gpa"] > biphenyl["youngs_modulus_gpa"]
+    assert tetra_mb["youngs_modulus_gpa"] > dpe["youngs_modulus_gpa"] * 2.0
+
+    # 5. Zero heap allocations inside C99 c_step rollout loop with AQS mechanics enabled
+    lib = ctypes.CDLL(str(ensure_shared_library()))
+    lib.benchmark_c_step_rate.argtypes = [
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_size_t),
+    ]
+    lib.benchmark_c_step_rate.restype = ctypes.c_int
+    elapsed, allocs = ctypes.c_double(0.0), ctypes.c_size_t(0)
+    assert lib.benchmark_c_step_rate(500, ctypes.byref(elapsed), ctypes.byref(allocs)) == 0
+    assert allocs.value == 0

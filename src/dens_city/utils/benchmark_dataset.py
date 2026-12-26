@@ -202,11 +202,50 @@ def _gaff_atom_type(atom: Any) -> str:
     return sym.lower() if sym in ("F", "Cl", "Br", "I") else (("ss" if arom else "s") if sym == "S" else sym)
 
 
+def _compute_mol2_partial_charges(mol: Any) -> tuple[list[float], str]:
+    """Compute physical partial atomic charges (MMFF94 with Gasteiger-Marsili PEOE fallback)."""
+    import math as _math
+
+    from rdkit.Chem import AllChem
+
+    n = mol.GetNumAtoms()
+    formal_q = float(sum(a.GetFormalCharge() for a in mol.GetAtoms()))
+    if n == 0:
+        return [], "NO_CHARGES"
+    try:
+        mp = AllChem.MMFFGetMoleculeProperties(mol)
+        if mp is not None:
+            raw = [float(mp.GetMMFFPartialCharge(i)) for i in range(n)]
+            if all(_math.isfinite(q) for q in raw) and (max(abs(q) for q in raw) > 1e-6 or n == 1):
+                shift = (sum(raw) - formal_q) / float(n)
+                return [q - shift for q in raw], "MMFF94_CHARGES"
+    except Exception:
+        pass
+    try:
+        AllChem.ComputeGasteigerCharges(mol)
+        raw = []
+        for a in mol.GetAtoms():
+            val = 0.0
+            if a.HasProp("_GasteigerCharge"):
+                try:
+                    f = float(a.GetProp("_GasteigerCharge"))
+                    if _math.isfinite(f):
+                        val = f
+                except ValueError:
+                    val = 0.0
+            raw.append(val)
+        shift = (sum(raw) - formal_q) / float(n)
+        return [q - shift for q in raw], "GASTEIGER_CHARGES"
+    except Exception:
+        return [formal_q / float(n)] * n, "NO_CHARGES"
+
+
 def rdkit_mol_to_tripos_mol2(mol: Any, name: str) -> str:
-    """Convert an RDKit 3D molecule to a Tripos .mol2 string with Sybyl/GAFF atom types."""
+    """Convert an RDKit 3D molecule to a Tripos .mol2 string with Sybyl/GAFF atom types and physical charges."""
     conf = mol.GetConformer()
+    charges, charge_type = _compute_mol2_partial_charges(mol)
     atoms = [
-        (f"{a.GetSymbol()}{i + 1}", float(p.x), float(p.y), float(p.z), _gaff_atom_type(a), 0.0)
+        (f"{a.GetSymbol()}{i + 1}", float(p.x), float(p.y), float(p.z), _gaff_atom_type(a), float(charges[i]))
         for i, a in enumerate(mol.GetAtoms())
         for p in (conf.GetAtomPosition(i),)
     ]
@@ -218,7 +257,7 @@ def rdkit_mol_to_tripos_mol2(mol: Any, name: str) -> str:
         )
         for b in mol.GetBonds()
     ]
-    return format_mol2(name, atoms, bonds, charge_type="NO_CHARGES", subst_name="<1>", include_substructure=False)
+    return format_mol2(name, atoms, bonds, charge_type=charge_type, subst_name="<1>", include_substructure=False)
 
 
 def _ensure_3d_mol(mol: Any) -> Any:

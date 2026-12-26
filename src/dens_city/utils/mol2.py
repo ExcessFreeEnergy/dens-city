@@ -218,7 +218,11 @@ class MaterialLoader:
     ) -> Material:
         if not sites:
             raise ValueError(f"No valid atom sites provided for {identifier}")
-        eff_sigma, eff_eps_k = compute_effective_lj_parameters([s.sigma for s in sites], [s.epsilon_k for s in sites])
+        eff_sigma, eff_eps_k = compute_effective_lj_parameters(
+            [s.sigma for s in sites],
+            [s.epsilon_k for s in sites],
+            coords=[[s.x, s.y, s.z] for s in sites],
+        )
         temp = 300.0 if temperature_k is None else temperature_k
         if bulk_density_a3 is not None:
             density = bulk_density_a3

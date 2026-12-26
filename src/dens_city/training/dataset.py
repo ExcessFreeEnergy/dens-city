@@ -1,8 +1,11 @@
 """
-Static Contiguous Training Dataset Packer & Configuration.
-Loads molecular datasets into static GPU-resident ContiguousPackedDataset buffers
-with @TinyJit-precomputed Generalized Born descriptors, cached trunk embeddings,
-and deterministic thermal conformer ensembles.
+Static Contiguous Quantum-Charge Training Dataset Packer & Configuration.
+
+Strict zero-leakage invariant:
+- Packs ONLY microscopic atomic structures (coords, Z, mask), topological Pauling priors
+  (base_charges), formal charges (total_charges), and reference quantum AM1-BCC atomic
+  partial charges (ref_charges) parsed directly from input `.mol2` files.
+- Experimental ΔG_solv labels are NEVER read, packed, or used as training supervision.
 """
 
 from __future__ import annotations
@@ -31,24 +34,20 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class ChargeTrainingConfig:
-    epochs: int = 1000
-    warmup_epochs: int = 50
-    lr_head: float = 8e-4
-    lr_trunk: float = 2e-5
-    lr_min: float = 1e-7
+    epochs: int = 200
+    warmup_epochs: int = 40
+    lr_head: float = 1.5e-3
+    lr_trunk: float = 1e-4
+    lr_min: float = 1e-6
     batch_size: int = 32
-    huber_delta: float = 2.5
-    lambda_l2: float = 0.02
-    lambda_vdw: float = 0.002
-    lambda_global: float = 0.0005
-    max_delta_q: float = 0.25
-    max_delta_vdw: float = 3.5
-    max_delta_global: float = 25.0
+    huber_delta: float = 0.08
+    lambda_dipole: float = 0.10
+    lambda_l2: float = 1e-3
+    max_delta_q: float = 0.95
     n_particles: int = 128
     hidden_dim: int = 128
     num_layers: int = 7
     n_conformers: int = 8
-    dielectric_constant: float = 78.4
     weights_out: str = "data/checkpoints/egnn_charges_trained.npz"
     database_path: str = "FreeSolv/database.pickle"
     mol2_dir: str = "data/mol2files_gaff"
@@ -60,9 +59,8 @@ class ContiguousPackedDataset:
     atomic_numbers: Tensor
     atom_mask: Tensor
     base_charges: Tensor
+    ref_charges: Tensor
     total_charges: Tensor
-    vdw_energies: Tensor
-    expt_energies: Tensor
     solvent_features: Tensor
     cached_h: Optional[Tensor] = None
     coords_ensemble: Optional[Tensor] = None
@@ -73,7 +71,7 @@ class ContiguousPackedDataset:
 
 
 class SolvationDatasetProvider(Protocol):
-    """Minimal provider seam for injecting benchmark or custom datasets into ChargeTrainer."""
+    """Minimal provider seam for injecting molecular structure datasets into ChargeTrainer."""
 
     def load_entries(self) -> Sequence[Any]: ...
     def get_material(self, solute_id: str) -> Optional[Material]: ...
@@ -81,12 +79,17 @@ class SolvationDatasetProvider(Protocol):
 
 def pack_materials_to_numpy(
     materials: Sequence[Material], total_slots: int, n_particles: int
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Pack Material objects into zero-padded static (total_slots, N, ...) NumPy arrays."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Pack Material objects into zero-padded static (total_slots, N, ...) NumPy arrays.
+
+    Returns:
+        (coords, atomic_numbers, mask, base_charges, ref_charges, total_charges)
+    """
     coords = np.zeros((total_slots, n_particles, 3), dtype=np.float32)
     z = np.zeros((total_slots, n_particles), dtype=np.float32)
     mask = np.zeros((total_slots, n_particles, 1), dtype=np.float32)
     base_q = np.zeros((total_slots, n_particles), dtype=np.float32)
+    ref_q = np.zeros((total_slots, n_particles), dtype=np.float32)
     tot_q = np.zeros((total_slots, 1, 1), dtype=np.float32)
     for i, mat in enumerate(materials[:total_slots]):
         n_sites = min(n_particles, mat.num_sites)
@@ -94,15 +97,18 @@ def pack_materials_to_numpy(
             coords[i, s_idx] = (site.x, site.y, site.z)
             z[i, s_idx] = getattr(site, "atomic_number", 6)
             mask[i, s_idx, 0] = 1.0
+            ref_q[i, s_idx] = float(getattr(site, "charge", 0.0))
         if mat.base_charges:
             base_q[i, :n_sites] = mat.base_charges[:n_sites]
+        else:
+            base_q[i, :n_sites] = ref_q[i, :n_sites]
         tot_q[i, 0, 0] = float(mat.total_charge)
-    return coords, z, mask, base_q, tot_q
+    return coords, z, mask, base_q, ref_q, tot_q
 
 
 def _load_records(
     config: ChargeTrainingConfig, loader: MaterialLoader, dataset_provider: Optional[SolvationDatasetProvider]
-) -> List[Tuple[Material, float, float]]:
+) -> List[Material]:
     if dataset_provider is not None:
         provider: SolvationDatasetProvider = dataset_provider
         custom_mol2_dir: Optional[Path] = None
@@ -137,32 +143,16 @@ def _load_records(
             mat = mat or provider.get_material(entry.solute_id) or loader.load_material(entry.solute_id)
             if mat is None or mat.num_sites == 0:
                 continue
-            if dataset_provider is None or not mat.base_charges:
-                mat.compute_topological_base_charges(kappa=0.10, q_max=0.50)
-            props = getattr(entry, "properties", {}) or {}
-            vdw = (
-                float(props["calc_vdw"])
-                if "calc_vdw" in props
-                else float(
-                    mat.compute_solvation_in_solvent(solvent=getattr(entry, "solvent_name", "water"))
-                    if hasattr(mat, "compute_solvation_in_solvent")
-                    else getattr(mat, "solvation_free_energy_kcal_mol", 0.0)
-                )
-            )
-            records.append((mat, vdw, float(entry.expt_dG_solv)))
+            # Require genuine non-zero reference quantum charges (e.g. AM1-BCC from GAFF .mol2)
+            # Never touch entry.expt_dG_solv!
+            ref_vals = [float(getattr(s, "charge", 0.0)) for s in mat.sites]
+            if mat.num_sites > 1 and max(abs(q) for q in ref_vals) < 1e-6:
+                continue
+            # Compute topological Pauling base prior strictly from connectivity/electronegativities
+            mat.compute_topological_base_charges(kappa=0.10, q_max=0.50)
+            records.append(mat)
         except Exception as exc:
             logger.warning("Skipping entry %s during dataset packing: %s", entry.solute_id, exc)
-
-    if dataset_provider is None and not any(mat.name == "water" for mat, _, _ in records):
-        if (
-            water := next((e for e in entries if e.smiles == "O" or e.solute_name.lower() == "water"), None)
-        ) is not None:
-            try:
-                mw = loader.load_material("water")
-                mw.compute_topological_base_charges(kappa=0.10, q_max=0.50)
-                records.append((mw, float(mw.compute_solvation_in_solvent(solvent="water")), float(water.expt_dG_solv)))
-            except Exception as exc:
-                logger.warning("Failed to add FreeSolv water anchor: %s", exc)
     return records
 
 
@@ -173,32 +163,26 @@ def pack_training_dataset(
     loader: MaterialLoader,
     dataset_provider: Optional[SolvationDatasetProvider] = None,
 ) -> ContiguousPackedDataset:
-    """Load, pad, and realize a ContiguousPackedDataset with @TinyJit-cached trunk hidden states."""
-    records = _load_records(config, loader, dataset_provider)
-    B, N, num_real = config.batch_size, config.n_particles, len(records)
-    total_padded = ((num_real + B - 1) // B) * B
-    materials = [mat for mat, _, _ in records]
-    coords_np, z_np, mask_np, bq_np, tot_q_np = pack_materials_to_numpy(materials, total_padded, N)
-    vdw_np = np.array([v for _, v, _ in records] + [0.0] * (total_padded - num_real), dtype=np.float32)
-    expt_np = np.array([e for _, _, e in records] + [0.0] * (total_padded - num_real), dtype=np.float32)
+    """Load, pad, and realize a ContiguousPackedDataset for pure quantum charge & dipole training."""
+    materials = _load_records(config, loader, dataset_provider)
+    B, N, num_real = config.batch_size, config.n_particles, len(materials)
+    total_padded = max(B, ((num_real + B - 1) // B) * B)
+    coords_np, z_np, mask_np, bq_np, rq_np, tot_q_np = pack_materials_to_numpy(materials, total_padded, N)
     names = [m.name for m in materials] + [f"pad_dummy_{i}" for i in range(num_real, total_padded)]
 
-    coords_t, z_t, mask_t, bq_t, tot_q_t, vdw_t, expt_t = (
+    coords_t, z_t, mask_t, bq_t, rq_t, tot_q_t = (
         Tensor(coords_np),
         Tensor(z_np),
         Tensor(mask_np),
         Tensor(bq_np),
+        Tensor(rq_np),
         Tensor(tot_q_np),
-        Tensor(vdw_np),
-        Tensor(expt_np),
     )
-    Tensor.realize(coords_t, z_t, mask_t, bq_t, tot_q_t, vdw_t, expt_t)
+    Tensor.realize(coords_t, z_t, mask_t, bq_t, rq_t, tot_q_t)
 
-    sf_np, h_np = (
-        np.zeros((total_padded, N, 4), dtype=np.float32),
-        np.zeros((total_padded, N, config.hidden_dim), dtype=np.float32),
-    )
-    if total_padded > 0:
+    sf_np = np.zeros((total_padded, N, 4), dtype=np.float32)
+    h_np = np.zeros((total_padded, N, config.hidden_dim), dtype=np.float32)
+    if num_real > 0:
         idx_buf, sf_buf, h_buf = (
             Tensor(np.arange(B, dtype=np.int32)),
             Tensor.zeros(B, N, 4, dtype=dtypes.float32),
@@ -236,9 +220,8 @@ def pack_training_dataset(
         atomic_numbers=z_t,
         atom_mask=mask_t,
         base_charges=bq_t,
+        ref_charges=rq_t,
         total_charges=tot_q_t,
-        vdw_energies=vdw_t,
-        expt_energies=expt_t,
         solvent_features=sf_t,
         cached_h=h_t,
         coords_ensemble=coords_ens_t,

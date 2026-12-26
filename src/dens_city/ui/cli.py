@@ -430,34 +430,10 @@ Execution Modes & Examples:
         help="Clean up intermediate artifact pools to prevent disk space creep",
     )
     mode_group.add_argument(
-        "--recalibrate-krr",
+        "--train-quantum-charges",
         action="store_true",
         default=False,
-        help="Recalibrate the analytical Delta-KRR residual model using exact Cholesky decomposition across FreeSolv and Solvatum datasets",
-    )
-    mode_group.add_argument(
-        "--krr-sigma",
-        type=float,
-        default=25.0,
-        help="Gaussian RBF kernel lengthscale parameter for Delta-KRR (default: 25.0)",
-    )
-    mode_group.add_argument(
-        "--krr-lambda",
-        type=float,
-        default=1e-3,
-        help="L2 ridge regularization penalty for Delta-KRR matrix inversion (default: 1e-3)",
-    )
-    mode_group.add_argument(
-        "--krr-out",
-        type=str,
-        default="data/checkpoints/krr_residual_weights.npz",
-        help="Output filepath for recalibrated Delta-KRR checkpoint archive",
-    )
-    mode_group.add_argument(
-        "--krr-deduplicate",
-        action="store_true",
-        default=True,
-        help="Enforce canonical SMILES and feature-space deduplication to prevent Gram singularity and LOOCV data leakage",
+        help="Train EGNNForceField strictly on quantum AM1-BCC atomic partial charges and 3D dipoles (zero experimental Delta G_solv supervision)",
     )
 
     # -------------------------------------------------------------------------
@@ -1443,21 +1419,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 0 if passed else 1
 
     # =========================================================================
-    # MODE 9.5: Analytical Delta-KRR Universal Recalibration
+    # MODE 9.5: Pure Quantum-Charge EGNN Training (Zero Delta G_solv Labels)
     # =========================================================================
-    if args.recalibrate_krr:
-        from dens_city.training import recalibrate_universal_krr
+    if args.train_quantum_charges:
+        from dens_city.training import ChargeTrainingConfig, run_train_charges
 
-        print(colored("=" * 88, "magenta"))
-        print(colored("  MODE 9.5: Universal Analytical Delta-KRR Recalibration", "magenta"))
-        print(colored("=" * 88, "magenta"))
-        recalibrate_universal_krr(
-            sigma=args.krr_sigma,
-            reg_lambda=args.krr_lambda,
-            save_path=args.krr_out,
-            deduplicate=args.krr_deduplicate,
-            verbose=True,
-        )
+        print(colored("=" * 88, "cyan"))
+        print(colored("  MODE 9.5: Pure Quantum-Charge & Dipole EGNN Training", "cyan"))
+        print(colored("=" * 88, "cyan"))
+        cfg = ChargeTrainingConfig(epochs=int(args.charge_epochs))
+        out_ckpt = run_train_charges(config=cfg, verbose=True)
+        print(colored(f"  Saved pure quantum-charge checkpoint to: {out_ckpt}", "green"))
         return 0
 
     # =========================================================================

@@ -200,7 +200,7 @@ def _render_verification_report(
         "",
         "## 1. Executive Summary & Verification Status",
         "",
-        f"Evaluated {len(results)} materials across EOS, cDFT, Boltzmann conformer ensembling, and Delta-KRR readouts.",
+        f"Evaluated {len(results)} materials across EOS, cDFT, Boltzmann conformer ensembling, and first-principles 3D COSMO-RS readouts.",
         "",
         "## 2. Statistical Metrics & Global Variance Analysis",
         "",

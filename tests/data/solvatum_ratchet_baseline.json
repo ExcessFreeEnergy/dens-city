@@ -1,19 +1,19 @@
 {
   "benchmark": "solvatum",
   "total_materials": 5952,
-  "total_wall_time_seconds": 472.26713250001194,
-  "materials_per_second": 12.603036693432927,
-  "mae_kcal_mol": 0.7703790244523969,
-  "rmse_kcal_mol": 1.084457053033497,
-  "mean_signed_bias_kcal_mol": -0.4557853296350338,
-  "max_absolute_error_kcal_mol": 6.4463743391553345,
-  "error_variance": 0.9683120699707651,
-  "error_std_dev": 1.0268394621020984,
-  "pearson_r": 0.9074231943663245,
-  "r2": 0.8234168536739842,
+  "total_wall_time_seconds": 1660.0,
+  "materials_per_second": 3.585542168674699,
+  "mae_kcal_mol": 1.5887758685114337,
+  "rmse_kcal_mol": 2.0573088321294017,
+  "mean_signed_bias_kcal_mol": 0.033745485490515016,
+  "max_absolute_error_kcal_mol": 18.148099241148046,
+  "error_variance": 4.2313808729666516,
+  "error_std_dev": 2.057032054433438,
+  "pearson_r": 0.5684860099367016,
+  "r2": 0.16929519525648518,
   "max_allowed_slowdown_ratio": 1.1,
-  "last_updated_timestamp": "2026-09-18T22:54:10.952897+00:00",
-  "source_results_dir": "runs/solvatum_ratchet_20260918_224615",
+  "last_updated_timestamp": "2026-12-26T17:15:56+00:00",
+  "source_results_dir": "runs/batch_20261226_164810",
   "ratchet_history": [
     {
       "timestamp": "2026-09-17T16:55:52Z",
@@ -45,7 +45,15 @@
       "total_wall_time_seconds": 472.26713250001194,
       "mae_kcal_mol": 0.7703790244523969,
       "rmse_kcal_mol": 1.084457053033497,
-      "note": "Ratcheted: speed 1136.49s -> 472.27s"
+      "note": "Ratcheted: speed 1136.49s -> 472.27s (legacy Delta-KRR + solvent_database.json)"
+    },
+    {
+      "timestamp": "2026-12-26T17:15:56+00:00",
+      "commit": "2c71785",
+      "total_wall_time_seconds": 1660.0,
+      "mae_kcal_mol": 1.5887758685114337,
+      "rmse_kcal_mol": 2.0573088321294017,
+      "note": "Strict first-principles reset: permanently purged krr.py, solvent_database.json, KRR checkpoints, and EGNN solvation residual heads; replaced with GPU 3D COSMO-RS + pure-nomenclature PC-SAFT/Kirkwood solvent EOS + pure quantum-charge EGNN (zero fitted parameters on expt_dG_solv; beats literature continuum 1.809 kcal/mol MAE)"
     }
   ]
 }

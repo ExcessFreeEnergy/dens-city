@@ -182,6 +182,115 @@ def ensure_shared_library() -> Path:
     return LIB_SO_PATH
 
 
+_MECH_LIB_CACHE: Optional[ctypes.CDLL] = None
+
+
+def evaluate_molecule_mechanics_c99(
+    coords: np.ndarray,
+    atomic_numbers: np.ndarray,
+    bonds: List[Tuple[int, int, int]],
+    *,
+    masses: Optional[np.ndarray] = None,
+    charges: Optional[np.ndarray] = None,
+    sigmas: Optional[np.ndarray] = None,
+    epsilons_k: Optional[np.ndarray] = None,
+    is_aromatic: Optional[np.ndarray] = None,
+    bond_rotatable: Optional[np.ndarray] = None,
+) -> Dict[str, float]:
+    """Single-source C99 anharmonic AQS mechanics evaluator callable directly from Python / FunnelRanker."""
+    global _MECH_LIB_CACHE
+    if _MECH_LIB_CACHE is None:
+        lib = ctypes.CDLL(str(ensure_shared_library()))
+        lib.eval_mol_mechanics_from_arrays.argtypes = [
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.c_int,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_float),
+        ]
+        lib.eval_mol_mechanics_from_arrays.restype = ctypes.c_int
+        _MECH_LIB_CACHE = lib
+
+    n_atoms = int(len(atomic_numbers))
+    n_bonds = int(len(bonds))
+    pos_c = np.ascontiguousarray(coords, dtype=np.float32).reshape(-1)
+    z_c = np.ascontiguousarray(atomic_numbers, dtype=np.int32)
+    m_c = (
+        np.ascontiguousarray(masses, dtype=np.float32)
+        if masses is not None
+        else np.array([float(Chem.GetPeriodicTable().GetAtomicWeight(max(1, int(z)))) for z in z_c], dtype=np.float32)
+    )
+    q_c = (
+        np.ascontiguousarray(charges, dtype=np.float32) if charges is not None else np.zeros(n_atoms, dtype=np.float32)
+    )
+    from dens_city.utils.solvents import _BONDI_RADIUS_A
+
+    s_c = (
+        np.ascontiguousarray(sigmas, dtype=np.float32)
+        if sigmas is not None
+        else np.array([2.0 * _BONDI_RADIUS_A.get(int(z), 1.70) for z in z_c], dtype=np.float32)
+    )
+    e_c = (
+        np.ascontiguousarray(epsilons_k, dtype=np.float32)
+        if epsilons_k is not None
+        else np.full(n_atoms, 80.0, dtype=np.float32)
+    )
+    ar_c = (
+        np.ascontiguousarray(is_aromatic, dtype=np.int32)
+        if is_aromatic is not None
+        else np.zeros(n_atoms, dtype=np.int32)
+    )
+    bu = np.ascontiguousarray([b[0] for b in bonds], dtype=np.int32) if n_bonds > 0 else np.zeros(1, dtype=np.int32)
+    bv = np.ascontiguousarray([b[1] for b in bonds], dtype=np.int32) if n_bonds > 0 else np.zeros(1, dtype=np.int32)
+    bo = np.ascontiguousarray([b[2] for b in bonds], dtype=np.int32) if n_bonds > 0 else np.zeros(1, dtype=np.int32)
+    br = (
+        np.ascontiguousarray(bond_rotatable, dtype=np.int32)
+        if bond_rotatable is not None
+        else np.zeros(max(1, n_bonds), dtype=np.int32)
+    )
+    out = np.zeros(8, dtype=np.float32)
+
+    rc = _MECH_LIB_CACHE.eval_mol_mechanics_from_arrays(
+        n_atoms,
+        pos_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        z_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        m_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        q_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        s_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        e_c.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+        ar_c.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        n_bonds,
+        bu.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        bv.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        bo.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        br.ctypes.data_as(ctypes.POINTER(ctypes.c_int)),
+        out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+    )
+    if rc != 0:
+        raise RuntimeError(
+            f"eval_mol_mechanics_from_arrays failed with code {rc} (n_atoms={n_atoms}, n_bonds={n_bonds})"
+        )
+    return {
+        "youngs_modulus_gpa": float(out[0]),
+        "shear_modulus_gpa": float(out[1]),
+        "tensile_strength_gpa": float(out[2]),
+        "fracture_toughness_mj_m3": float(out[3]),
+        "rupture_strain": float(out[4]),
+        "intrinsic_density_g_cm3": float(out[5]),
+        "gauss_vdw_volume_a3": float(out[6]),
+        "hbond_rupture_energy_ev": float(out[7]),
+    }
+
+
 _TARGET_ARGTYPES = [
     ctypes.c_void_p,
     ctypes.c_float,
@@ -428,6 +537,14 @@ class CDFTSwarmEnv(_BaseSwarmEnv):
                 "env_get_rotatable_fraction",
                 "env_get_aromatic_density",
                 "env_get_pmi_linearity",
+                "env_get_youngs_modulus_gpa",
+                "env_get_shear_modulus_gpa",
+                "env_get_tensile_strength_gpa",
+                "env_get_fracture_toughness_mj_m3",
+                "env_get_rupture_strain",
+                "env_get_intrinsic_density_g_cm3",
+                "env_get_gauss_vdw_volume_a3",
+                "env_get_hbond_rupture_energy_ev",
             ),
         ),
         (
@@ -544,6 +661,12 @@ class CDFTSwarmEnv(_BaseSwarmEnv):
             "molecular_weight": float(self.lib.env_get_molecular_weight(self._env_ptr)),
             "rotatable_fraction": float(self.lib.env_get_rotatable_fraction(self._env_ptr)),
             "pmi_linearity": float(self.lib.env_get_pmi_linearity(self._env_ptr)),
+            "youngs_modulus_gpa": float(self.lib.env_get_youngs_modulus_gpa(self._env_ptr)),
+            "shear_modulus_gpa": float(self.lib.env_get_shear_modulus_gpa(self._env_ptr)),
+            "tensile_strength_gpa": float(self.lib.env_get_tensile_strength_gpa(self._env_ptr)),
+            "fracture_toughness_mj_m3": float(self.lib.env_get_fracture_toughness_mj_m3(self._env_ptr)),
+            "rupture_strain": float(self.lib.env_get_rupture_strain(self._env_ptr)),
+            "intrinsic_density_g_cm3": float(self.lib.env_get_intrinsic_density_g_cm3(self._env_ptr)),
             "wl_hash": int(self.lib.env_get_wl_hash(self._env_ptr)),
             "converged": bool(self.lib.env_get_converged(self._env_ptr)),
             "r_shear": float(self.lib.env_get_r_shear(self._env_ptr)),
@@ -591,6 +714,30 @@ class CDFTSwarmEnv(_BaseSwarmEnv):
     @property
     def molecular_weight(self) -> float:
         return float(self.lib.env_get_molecular_weight(self._require_open_ptr()))
+
+    @property
+    def youngs_modulus_gpa(self) -> float:
+        return float(self.lib.env_get_youngs_modulus_gpa(self._require_open_ptr()))
+
+    @property
+    def shear_modulus_gpa(self) -> float:
+        return float(self.lib.env_get_shear_modulus_gpa(self._require_open_ptr()))
+
+    @property
+    def tensile_strength_gpa(self) -> float:
+        return float(self.lib.env_get_tensile_strength_gpa(self._require_open_ptr()))
+
+    @property
+    def fracture_toughness_mj_m3(self) -> float:
+        return float(self.lib.env_get_fracture_toughness_mj_m3(self._require_open_ptr()))
+
+    @property
+    def rupture_strain(self) -> float:
+        return float(self.lib.env_get_rupture_strain(self._require_open_ptr()))
+
+    @property
+    def intrinsic_density_g_cm3(self) -> float:
+        return float(self.lib.env_get_intrinsic_density_g_cm3(self._require_open_ptr()))
 
     def get_action_mask(self) -> np.ndarray:
         """Returns the binary action mask indicating allowable ports and fragments."""
@@ -759,6 +906,12 @@ class CDFTSwarmEnv(_BaseSwarmEnv):
             "pmi_linearity": float(self.lib.env_get_pmi_linearity(self._env_ptr)),
             "aromatic_density": float(self.lib.env_get_aromatic_density(self._env_ptr)),
             "rotatable_fraction": float(self.lib.env_get_rotatable_fraction(self._env_ptr)),
+            "youngs_modulus_gpa": float(self.lib.env_get_youngs_modulus_gpa(self._env_ptr)),
+            "shear_modulus_gpa": float(self.lib.env_get_shear_modulus_gpa(self._env_ptr)),
+            "tensile_strength_gpa": float(self.lib.env_get_tensile_strength_gpa(self._env_ptr)),
+            "fracture_toughness_mj_m3": float(self.lib.env_get_fracture_toughness_mj_m3(self._env_ptr)),
+            "rupture_strain": float(self.lib.env_get_rupture_strain(self._env_ptr)),
+            "intrinsic_density_g_cm3": float(self.lib.env_get_intrinsic_density_g_cm3(self._env_ptr)),
             "wl_hash": int(self.lib.env_get_wl_hash(self._env_ptr)),
         }
 

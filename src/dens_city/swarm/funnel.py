@@ -363,12 +363,40 @@ def run_generative_funnel(
             num_real = np.maximum(1.0, mask_chunk.reshape(egnn_batch_size, -1).sum(axis=1))
             f_rms_np = np.sqrt(np.sum(f_np**2, axis=(1, 2)) / num_real).astype(np.float32)
 
+            # Stage 3b Quantum Axial Strain Verification:
+            # Apply +delta_eps = 0.01 along each candidate's principal axis in a single batched GPU pass
+            delta_eps = 0.01
+            x_strained = x_chunk.copy()
+            span_arr = np.ones(egnn_batch_size, dtype=np.float32)
+            for local_i in range(count_i):
+                n_i = int(round(float(num_real[local_i])))
+                if n_i >= 2:
+                    pts = x_chunk[local_i, :n_i]
+                    com_i = np.mean(pts, axis=0)
+                    rel = pts - com_i
+                    cov = rel.T @ rel
+                    eigvals, eigvecs = np.linalg.eigh(cov)
+                    axis = eigvecs[:, int(np.argmax(eigvals))]
+                    proj = rel @ axis
+                    span_arr[local_i] = max(1.0, float(np.max(proj) - np.min(proj)))
+                    x_strained[local_i, :n_i] = com_i + rel + (delta_eps * proj[:, None]) * axis[None, :]
             x_buf.grad = None
+            x_buf.assign(Tensor(x_strained)).realize()
+            x_buf.requires_grad = True
+            u_str_t, _ = egnn.get_jit_evaluator()(x_buf, z_buf, mask_buf, mol_mask_buf)
+            u_str_np = u_str_t.numpy().astype(np.float32)
+            x_buf.grad = None
+            # Clear parameter gradients immediately after reverse-mode force autodiff (AGENTS.md Rule 5)
+            egnn.clear_param_grads() if hasattr(egnn, "clear_param_grads") else None
 
             for local_i in range(count_i):
                 global_i = start_i + local_i
                 pipeline_results[global_i].egnn_energy = float(u_np[local_i])
                 pipeline_results[global_i].egnn_force_rms = float(f_rms_np[local_i])
+                du_ev = max(0.0, float(u_str_np[local_i] - u_np[local_i]) * 0.0433641)
+                vol_est = max(10.0, float(candidate_batch.metadata[global_i].get("gauss_vdw_volume_a3", 120.0)) / 0.64)
+                e_qm_gpa = (2.0 * du_ev / (vol_est * delta_eps * delta_eps)) * 160.217662
+                candidate_batch.metadata[global_i]["egnn_axial_modulus_gpa"] = float(min(1000.0, e_qm_gpa))
 
         t_egnn = time.perf_counter() - t0_egnn
         if verbose:

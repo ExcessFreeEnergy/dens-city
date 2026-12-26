@@ -64,6 +64,12 @@ class RankedCandidate:
     pmi_linearity: float = 0.0
     aromatic_density: float = 0.0
     rotatable_fraction: float = 0.0
+    youngs_modulus_gpa: float = 0.0
+    shear_modulus_gpa: float = 0.0
+    tensile_strength_gpa: float = 0.0
+    fracture_toughness_mj_m3: float = 0.0
+    intrinsic_density_g_cm3: float = 0.0
+    egnn_axial_modulus_gpa: float = 0.0
     mol2_content: str = ""
     sa_score: Optional[float] = None
     smiles: str = ""
@@ -87,13 +93,15 @@ def _deduplicate_candidates(evaluated: List[RankedCandidate]) -> List[RankedCand
 
 
 def _mark_pareto_frontier(candidates: List[RankedCandidate]) -> None:
-    """Assigns 1-based rank and marks non-dominated candidates across the 5-objective frontier."""
+    """Assigns 1-based rank and marks non-dominated candidates across thermodynamics + physical AQS mechanics."""
     objs = [
         (
             c.wall_pressure_bar,
             c.bg_log_likelihood,
             -(c.egnn_energy if c.egnn_energy != 0.0 else c.bg_energy_mean),
             -c.egnn_force_rms,
+            c.tensile_strength_gpa,
+            c.fracture_toughness_mj_m3,
             c.rl_reward,
         )
         for c in candidates
@@ -208,6 +216,12 @@ class FunnelRanker:
             pmi_linearity=float(meta.get("pmi_linearity", 0.0)),
             aromatic_density=float(meta.get("aromatic_density", 0.0)),
             rotatable_fraction=float(meta.get("rotatable_fraction", 0.0)),
+            youngs_modulus_gpa=float(meta.get("youngs_modulus_gpa", 0.0)),
+            shear_modulus_gpa=float(meta.get("shear_modulus_gpa", 0.0)),
+            tensile_strength_gpa=float(meta.get("tensile_strength_gpa", 0.0)),
+            fracture_toughness_mj_m3=float(meta.get("fracture_toughness_mj_m3", 0.0)),
+            intrinsic_density_g_cm3=float(meta.get("intrinsic_density_g_cm3", 0.0)),
+            egnn_axial_modulus_gpa=float(meta.get("egnn_axial_modulus_gpa", 0.0)),
             mol2_content=mol2_str,
             sa_score=sa_score,
             smiles=smiles_str,

@@ -137,6 +137,70 @@ int env_get_hba_count(Env* env) {
     return (env->terminal_graph.num_atoms > 0) ? env->terminal_mechanics.hba_count : env->mechanics.hba_count;
 }
 
+// First-Principles Atomistic AQS Mechanical Observable Getters
+static inline const MechanicsProfile* get_active_mechanics(Env* env) {
+    if (!env) return NULL;
+    return (env->terminal_graph.num_atoms > 0) ? &env->terminal_mechanics : &env->mechanics;
+}
+float env_get_youngs_modulus_gpa(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->youngs_modulus_gpa : 0.0f; }
+float env_get_shear_modulus_gpa(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->shear_modulus_gpa : 0.0f; }
+float env_get_tensile_strength_gpa(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->tensile_strength_gpa : 0.0f; }
+float env_get_fracture_toughness_mj_m3(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->fracture_toughness_mj_m3 : 0.0f; }
+float env_get_rupture_strain(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->rupture_strain : 0.0f; }
+float env_get_intrinsic_density_g_cm3(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->intrinsic_density_g_cm3 : 0.0f; }
+float env_get_gauss_vdw_volume_a3(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->gauss_vdw_volume_a3 : 0.0f; }
+float env_get_hbond_rupture_energy_ev(Env* env) { const MechanicsProfile* m = get_active_mechanics(env); return m ? m->hbond_rupture_energy_ev : 0.0f; }
+
+// Single-source stateless C99 AQS mechanics evaluator callable directly from Python / FunnelRanker
+// out_8 must hold 8 floats: [E_gpa, G_gpa, sigma_max_gpa, W_f_mj_m3, eps_f, rho_g_cm3, V_vdw_a3, hb_e0_ev]
+int eval_mol_mechanics_from_arrays(
+    int num_atoms,
+    const float* pos_xyz,
+    const int* atomic_z,
+    const float* masses,
+    const float* charges,
+    const float* sigmas,
+    const float* epsilons_k,
+    const int* is_aromatic,
+    int num_bonds,
+    const int* bond_u,
+    const int* bond_v,
+    const int* bond_order,
+    const int* bond_rotatable,
+    float* out_8
+) {
+    if (!out_8 || num_atoms <= 0 || num_atoms > MAX_ATOMS || num_bonds < 0 || num_bonds > MAX_BONDS) return -1;
+    MolecularGraph g;
+    memset(&g, 0, sizeof(MolecularGraph));
+    g.num_atoms = num_atoms;
+    for (int i = 0; i < num_atoms; i++) {
+        g.atoms[i].pos = vec3_create(pos_xyz[i * 3 + 0], pos_xyz[i * 3 + 1], pos_xyz[i * 3 + 2]);
+        g.atoms[i].atomic_number = atomic_z[i];
+        g.atoms[i].mass = (masses && masses[i] > 0.0f) ? masses[i] : 12.011f;
+        g.atoms[i].charge = charges ? charges[i] : 0.0f;
+        g.atoms[i].sigma = (sigmas && sigmas[i] > 0.1f) ? sigmas[i] : 3.4f;
+        g.atoms[i].epsilon_k = (epsilons_k && epsilons_k[i] >= 0.0f) ? epsilons_k[i] : 80.0f;
+        g.atoms[i].is_aromatic = (is_aromatic && is_aromatic[i] != 0);
+    }
+    g.num_bonds = num_bonds;
+    for (int b = 0; b < num_bonds; b++) {
+        g.bonds[b].atom_u = bond_u[b];
+        g.bonds[b].atom_v = bond_v[b];
+        g.bonds[b].bond_order = bond_order ? bond_order[b] : 1;
+        g.bonds[b].is_rotatable = (bond_rotatable && bond_rotatable[b] != 0);
+    }
+    MechanicsProfile p = evaluate_mechanics_ex(&g, true);
+    out_8[0] = p.youngs_modulus_gpa;
+    out_8[1] = p.shear_modulus_gpa;
+    out_8[2] = p.tensile_strength_gpa;
+    out_8[3] = p.fracture_toughness_mj_m3;
+    out_8[4] = p.rupture_strain;
+    out_8[5] = p.intrinsic_density_g_cm3;
+    out_8[6] = p.gauss_vdw_volume_a3;
+    out_8[7] = p.hbond_rupture_energy_ev;
+    return 0;
+}
+
 // Molecular Graph getters
 static inline MolecularGraph* get_active_graph(Env* env) {
     if (!env) return NULL;

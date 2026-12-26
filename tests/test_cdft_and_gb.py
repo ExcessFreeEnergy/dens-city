@@ -42,7 +42,9 @@ def test_fmt_wca_integrals_wall_steric_exclusion_and_dispersion_scaling() -> Non
     assert np.all(dv_ext[v_ext >= 1e6] == 0.0)
 
     assert math.isclose(MaterialLoader.load_material("argon").effective_epsilon_k, 119.8, rel_tol=1e-2)
-    assert 400.0 <= MaterialLoader.load_material("5cb").effective_epsilon_k <= 1200.0
+    # Surface-intensive effective LJ well depth eliminates the old O(N) dispersion explosion (400-1200 K)
+    eps_5cb = MaterialLoader.load_material("5cb").effective_epsilon_k
+    assert 20.0 <= eps_5cb <= 200.0
 
 
 @pytest.mark.gpu
