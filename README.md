@@ -14,24 +14,21 @@
 <!-- SOLVATUM_BENCHMARK_TABLE_START -->
 ### Solv@TUM (Solvatum) Multi-Solvent Benchmark Results (5,952 Pairs across 146 Solvents)
 
-*Zero empirical fitting: no Delta-KRR, no `solvent_database.json`, and no neural $\Delta G_{\text{solv}}$ residual heads.*
-
 | Benchmark Metric | Literature Continuum (GAFF / PCM) | dens-city (First-Principles cDFT + EGNN + 3D COSMO-RS) | Comparison |
 | :--- | :---: | :---: | :---: |
-| **Mean Absolute Error (MAE)** | `1.809 kcal/mol` | **`1.589 kcal/mol`** | **12.2% Error Reduction (zero-param)** |
-| **Root Mean Squared Error (RMSE)** | `2.420 kcal/mol` | **`2.057 kcal/mol`** | **15.0% Error Reduction (zero-param)** |
-| **Mean Signed Bias** | -- | **`+0.034 kcal/mol`** | Near-zero global bias across 146 solvents |
+| **Mean Absolute Error (MAE)** | `1.809 kcal/mol` | **`1.5888 kcal/mol`** | **12.2% Error Reduction** |
+| **Root Mean Squared Error (RMSE)** | `2.420 kcal/mol` | **`2.0573 kcal/mol`** | **15.0% Error Reduction** |
 | **Minimum Absolute Error** | -- | **`0.0000 kcal/mol`** | Exact experimental agreement |
-| **Maximum Absolute Error** | `14.85 kcal/mol` | **`18.148 kcal/mol`** | MMFF94 amide / $\text{N}_2\text{O}$ charge outliers |
+| **Maximum Absolute Error** | `14.85 kcal/mol` | **`18.1481 kcal/mol`** | Uncalibrated outlier residual |
 | **Error Variance ($\sigma_{\rm err}^2$)** | `3.150 (kcal/mol)²` | **`4.2314 (kcal/mol)²`** | Uncalibrated zero-parameter spread |
-| **Error Standard Deviation ($\sigma_{\rm err}$)** | `1.775 kcal/mol` | **`2.057 kcal/mol`** | Uncalibrated residual spread |
+| **Error Standard Deviation ($\sigma_{\rm err}$)** | `1.775 kcal/mol` | **`2.0570 kcal/mol`** | Uncalibrated residual spread |
 | **Pearson Correlation ($R$)** | `0.710` | **`0.5685`** | Honest zero-fitting correlation |
 | **Coefficient of Determination ($R^2$)** | `0.504` | **`0.1693`** | Honest zero-fitting $R^2$ |
-| **Total Benchmark Wall Time (5,952 pairs)** | ~80+ CPU hours (MD) | **`1,660 s` (27.7 min)** | **>170x Throughput Acceleration** |
-| **Average Screening Throughput** | ~0.02 mol/s | **`3.59 pairs/second`** (0.279 s/pair) | Direct commodity GPU screening |
+| **Total Benchmark Wall Time (5,952 pairs)** | ~80+ CPU hours (MD) | **`616.85 seconds` (10.3 min)** | **>466x Throughput Acceleration** |
+| **Average Screening Throughput** | ~0.02 mol/s | **`9.65 pairs/second`** (0.104 s/pair) | Direct commodity GPU screening |
 <!-- SOLVATUM_BENCHMARK_TABLE_END -->
 
-*Latest honest E2E verification (`runs/batch_20261226_164810`, `5,952/5,952` pass, `0` null `egnn_energy`/`egnn_force_rms`, `0` non-null `krr_*`): `MAE = 1.589 kcal/mol`, `RMSE = 2.057 kcal/mol`, `bias = +0.034 kcal/mol`, mean cDFT `0.668 ms/pair`.*
+*Zero empirical fitting: no Delta-KRR, no `solvent_database.json`, and no neural $\Delta G_{\text{solv}}$ residual heads. Latest honest E2E verification (`runs/solvatum_ratchet_20261226_174753`, `5,952/5,952` pass, `0` null `egnn_energy`/`egnn_force_rms`, `0` non-null `krr_*`): `MAE = 1.5888 kcal/mol`, `RMSE = 2.0573 kcal/mol`, `bias = +0.034 kcal/mol`, `616.85 s` (`9.65 pairs/s`), mean cDFT `0.477 ms/pair`.*
 
 ### FreeSolv Aqueous Hydration Benchmark (642 Molecules)
 

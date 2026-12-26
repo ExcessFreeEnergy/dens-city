@@ -1,10 +1,10 @@
 {
   "benchmark": "solvatum",
   "total_materials": 5952,
-  "total_wall_time_seconds": 1660.0,
-  "materials_per_second": 3.585542168674699,
-  "mae_kcal_mol": 1.5887758685114337,
-  "rmse_kcal_mol": 2.0573088321294017,
+  "total_wall_time_seconds": 616.848142568022,
+  "materials_per_second": 9.649052318162168,
+  "mae_kcal_mol": 1.5887754375469194,
+  "rmse_kcal_mol": 2.0573087384965465,
   "mean_signed_bias_kcal_mol": 0.033745485490515016,
   "max_absolute_error_kcal_mol": 18.148099241148046,
   "error_variance": 4.2313808729666516,
@@ -12,8 +12,8 @@
   "pearson_r": 0.5684860099367016,
   "r2": 0.16929519525648518,
   "max_allowed_slowdown_ratio": 1.1,
-  "last_updated_timestamp": "2026-12-26T17:15:56+00:00",
-  "source_results_dir": "runs/batch_20261226_164810",
+  "last_updated_timestamp": "2026-12-26T17:58:15.766512+00:00",
+  "source_results_dir": "runs/solvatum_ratchet_20261226_174753",
   "ratchet_history": [
     {
       "timestamp": "2026-09-17T16:55:52Z",
@@ -54,6 +54,22 @@
       "mae_kcal_mol": 1.5887758685114337,
       "rmse_kcal_mol": 2.0573088321294017,
       "note": "Strict first-principles reset: permanently purged krr.py, solvent_database.json, KRR checkpoints, and EGNN solvation residual heads; replaced with GPU 3D COSMO-RS + pure-nomenclature PC-SAFT/Kirkwood solvent EOS + pure quantum-charge EGNN (zero fitted parameters on expt_dG_solv; beats literature continuum 1.809 kcal/mol MAE)"
+    },
+    {
+      "timestamp": "2026-12-26T17:47:36.236373+00:00",
+      "commit": "2c71785",
+      "total_wall_time_seconds": 1264.1626886080485,
+      "mae_kcal_mol": 1.5887754375469194,
+      "rmse_kcal_mol": 2.0573087384965465,
+      "note": "Ratcheted: speed 1660.00s -> 1264.16s"
+    },
+    {
+      "timestamp": "2026-12-26T17:58:15.766512+00:00",
+      "commit": "b3cba37",
+      "total_wall_time_seconds": 616.848142568022,
+      "mae_kcal_mol": 1.5887754375469194,
+      "rmse_kcal_mol": 2.0573087384965465,
+      "note": "Ratcheted: speed 1264.16s -> 616.85s"
     }
   ]
 }
